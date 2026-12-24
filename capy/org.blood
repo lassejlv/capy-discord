@@ -1,0 +1,189 @@
+/// The organization: projects, folders, people, models, docks and spend.
+namespace capy
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Repo { repo_full_name: str, base_branch: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Project {
+    id: str,
+    name: str,
+    code: str,
+    description: Option<str> = .None,
+    visibility: str = "org",
+    repos: Vec<Repo> = [],
+}
+
+pub fn list_projects() -> Vec<Project> needs { Api } fails { Error } { read<Page<Project>>(get("/projects")?)?.items }
+
+pub fn get_project(id: str) -> Project needs { Api } fails { Error } { read<Project>(get("/projects/${seg(id)}")?)? }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Variable { name: str, description: Option<str> = .None, updated_at: str = "" }
+
+/// Names and descriptions. Capy never gives a value back.
+pub fn list_variables(project: str) -> Vec<Variable> needs { Api } fails { Error } {
+    read<Page<Variable>>(get("/projects/${seg(project)}/environment-variables")?)?.items
+}
+
+@derive(std.Json)
+priv struct NewVariable { name: str, value: str, @std.Json(omit_empty: true) description: Option<str> }
+
+@derive(std.Json)
+priv struct NewVariables { entries: Vec<NewVariable> }
+
+pub fn set_variable(project: str, name: str, value: str, description: Option<str>) needs { Api } fails { Error } {
+    let entry = NewVariable { name: name.clone(), value: value.clone(), description: description.clone() }
+    let _ = send("PUT", "/projects/${seg(project)}/environment-variables", std.json.encode(NewVariables { entries: [entry] }))?
+}
+
+@derive(std.Json)
+priv struct Names { names: Vec<str> }
+
+pub fn delete_variable(project: str, name: str) needs { Api } fails { Error } {
+    let _ = send("DELETE", "/projects/${seg(project)}/environment-variables", std.json.encode(Names { names: [name.clone()] }))?
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Folder { id: str, name: Option<str> = .None, kind: str, visibility: str, section: str }
+
+pub fn Folder.title(f: Folder) -> str { if f.kind == "pinned" { "Pinned" } else { (f.name ?? "Untitled").clone() } }
+
+pub fn list_folders() -> Vec<Folder> needs { Api } fails { Error } { read<Page<Folder>>(get("/folders")?)?.items }
+
+pub fn folder_threads(folder: str) -> Page<Thread> needs { Api } fails { Error } {
+    read<Page<Thread>>(get("/folders/${seg(folder)}/threads?limit=25")?)?
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ThreadIds { thread_ids: Vec<str>, @std.Json(omit_empty: true) user_id: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Filed { thread_id: str, outcome: str }
+
+@derive(std.Json)
+priv struct FiledList { outcomes: Vec<Filed> }
+
+priv fn filed(text: str) fails { Error } {
+    for o in read<FiledList>(text)?.outcomes {
+        if o.outcome == "not_found" { fail .NotFound { what: "thread" } }
+        if o.outcome != "ok" { fail .Refused { tag: "capy/NotAllowed", why: "Capy won't file that thread there.", confirmable: false } }
+    }
+}
+
+pub fn file_thread(folder: str, thread: str, filed_there: bool) needs { Api } fails { Error } {
+    let method = if filed_there { "POST" } else { "DELETE" }
+    filed(send(method, "/folders/${seg(folder)}/threads", std.json.encode(ThreadIds { thread_ids: [thread.clone()] }))?)?
+}
+
+/// Pins for `user`; a personal key may leave it out and pins for its owner.
+pub fn pin_thread(thread: str, user: Option<str>, pinned: bool) needs { Api } fails { Error } {
+    let verb = if pinned { "pin" } else { "unpin" }
+    let body = std.json.encode(ThreadIds { thread_ids: [thread.clone()], user_id: user.clone() })
+    filed(send("POST", "/threads/$verb", body)?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct User { id: str, email: Option<str> = .None, first_name: Option<str> = .None, last_name: Option<str> = .None }
+
+pub fn User.name(u: User) -> str {
+    let full = "${u.first_name ?? ""} ${u.last_name ?? ""}".trim()
+    if full.is_empty() { (u.email ?? u.id).clone() } else { full }
+}
+
+pub fn list_users() -> Vec<User> needs { Api } fails { Error } { read<Page<User>>(get("/users")?)?.items }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Model { id: str, name: str, billing: str = "", reasoning_modes: Vec<str> = [] }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DefaultModel { model_id: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Models { items: Vec<Model>, default: Option<DefaultModel> = .None }
+
+pub fn list_models() -> Models needs { Api } fails { Error } { read<Models>(get("/models")?)? }
+
+@derive(Eq, Show, std.Json)
+pub struct Dock { id: str, name: str, online: bool, available: bool, paused: bool = false, default: bool = false }
+
+@derive(std.Json)
+priv struct Docks { docks: Vec<Dock> }
+
+pub fn list_docks() -> Vec<Dock> needs { Api } fails { Error } { read<Docks>(get("/docks")?)?.docks }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Included { feature: str, unit: str, granted: Amount, used: Amount }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Balance {
+    granted_dollars: Amount,
+    used_dollars: Amount,
+    remaining_dollars: Amount,
+    unlimited: bool,
+    resets_at: Option<str> = .None,
+    included: Vec<Included> = [],
+}
+
+pub fn usage_balance() -> Balance needs { Api } fails { Error } { read<Balance>(get("/usage/balance")?)? }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Dollars {
+    llm_dollars: Amount,
+    image_dollars: Amount,
+    vm_dollars: Amount,
+    standalone_token_fee_dollars: Amount,
+    billed_dollars: Amount,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tokens { input_tokens: Amount, output_tokens: Amount }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelSpend { label: str, dollars: Amount, unbilled: bool = false, tokens: Tokens }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MemberSpend { principal_user_id: Option<str> = .None, billed_dollars: Amount }
+
+@derive(Eq, Show, std.Json)
+pub struct Usage {
+    from: str,
+    to: str,
+    totals: Dollars,
+    tokens: Tokens,
+    members: Vec<MemberSpend> = [],
+    models: Vec<ModelSpend> = [],
+}
+
+/// Dates are ISO 8601. Left out, Capy picks its own window.
+pub fn usage_report(from: Option<str>, to: Option<str>) -> Usage needs { Api } fails { Error } {
+    let q = Query.new().maybe("from", from).maybe("to", to)
+    read<Usage>(get("/usage${q.text}")?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Dimensions { label: Option<str> = .None, user_id: Option<str> = .None, thread_id: Option<str> = .None, item_type: Option<str> = .None }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Bucket { start: str, dimensions: Dimensions, billed_dollars: Amount, tokens: Tokens }
+
+/// Spend per day, split by `user`, `thread` or `item` when asked.
+pub fn usage_by_day(from: str, to: str, group: Option<str>) -> Page<Bucket> needs { Api } fails { Error } {
+    let q = Query.new().with("from", from).with("to", to).with("granularity", "day").maybe("groupBy", group).with("limit", "1000")
+    read<Page<Bucket>>(get("/usage/series${q.text}")?)?
+}

@@ -1,0 +1,139 @@
+/// Everything a message or a form can be built from: text blocks, sections, containers, buttons,
+/// menus and fields.
+namespace discord
+
+@derive(Copy, Eq, Show)
+pub enum ButtonStyle { Primary, Secondary, Danger }
+
+@derive(Eq, Show, std.Json)
+pub struct SelectOption {
+    label: str,
+    value: str,
+    @std.Json(omit_empty: true) description: Option<str> = .None,
+    /// Whether it is the one already picked.
+    default: bool = false,
+}
+
+/// One node of a component tree. Build it with the functions below; they set the fields that
+/// belong together. `accessory`, `component` and `file` hold JSON that is already encoded.
+@derive(Eq, Show, std.Json)
+pub struct Component {
+    @std.Json(rename: "type") kind: u64,
+    @std.Json(omit_empty: true) content: Option<str> = .None,
+    @std.Json(omit_empty: true) style: Option<u64> = .None,
+    @std.Json(omit_empty: true) label: Option<str> = .None,
+    @std.Json(omit_empty: true) description: Option<str> = .None,
+    @std.Json(omit_empty: true) custom_id: Option<str> = .None,
+    @std.Json(omit_empty: true) url: Option<str> = .None,
+    @std.Json(omit_empty: true) disabled: Option<bool> = .None,
+    @std.Json(omit_empty: true) placeholder: Option<str> = .None,
+    @std.Json(omit_empty: true) options: Vec<SelectOption> = [],
+    @std.Json(omit_empty: true) required: Option<bool> = .None,
+    @std.Json(omit_empty: true) value: Option<str> = .None,
+    @std.Json(omit_empty: true) max_length: Option<u64> = .None,
+    @std.Json(raw: true, omit_empty: true) accessory: str = "",
+    @std.Json(raw: true, omit_empty: true) component: str = "",
+    @std.Json(raw: true, omit_empty: true) file: str = "",
+    @std.Json(omit_empty: true) components: Vec<Component> = [],
+}
+
+pub fn button(style: ButtonStyle, label: str, custom_id: str) -> Component {
+    let number: u64 = match style {
+        .Primary => 1,
+        .Secondary => 2,
+        .Danger => 4,
+    }
+    Component { kind: 2, style: .Some(number), label: .Some(clip(label, 80)), custom_id: .Some(custom_id.clone()) }
+}
+
+pub fn link_button(label: str, url: str) -> Component {
+    Component { kind: 2, style: .Some(5), label: .Some(clip(label, 80)), url: .Some(url.clone()) }
+}
+
+pub fn Component.off(move c: Component) -> Component {
+    c.disabled = .Some(true)
+    c
+}
+
+/// A menu of up to 25 choices.
+pub fn select(custom_id: str, placeholder: str, move options: Vec<SelectOption>) -> Component {
+    if options.len() > 25 { options.truncate(25) }
+    Component { kind: 3, custom_id: .Some(custom_id.clone()), placeholder: .Some(clip(placeholder, 150)), options }
+}
+
+/// Up to five buttons, or one menu.
+pub fn row(move components: Vec<Component>) -> Component { Component { kind: 1, components } }
+
+pub fn text_block(markdown: str) -> Component { Component { kind: 10, content: .Some(markdown.clone()) } }
+
+/// Text with a button at its right edge.
+pub fn section(markdown: str, side: Component) -> Component {
+    Component { kind: 9, components: [text_block(markdown)], accessory: std.json.encode(side) }
+}
+
+pub fn divider() -> Component { Component { kind: 14 } }
+
+/// A box around other components.
+pub fn container(move components: Vec<Component>) -> Component { Component { kind: 17, components } }
+
+@derive(std.Json)
+priv struct Address { url: str }
+
+/// Shows a file sent along with the message.
+pub fn file_block(name: str) -> Component {
+    Component { kind: 13, file: std.json.encode(Address { url: "attachment://$name" }) }
+}
+
+/// How many components a tree counts as. Discord allows 40 in a message.
+pub fn weigh(components: [Component]) -> u64 {
+    let n: u64 = 0
+    for c in components { n += 1 + weigh(c.components) + if c.accessory.is_empty() { 0 } else { 1 } }
+    n
+}
+
+/// A form field with its caption.
+priv fn labelled(caption: str, about: str, field: Component) -> Component {
+    Component {
+        kind: 18,
+        label: .Some(clip(caption, 45)),
+        description: if about.is_empty() { .None } else { .Some(clip(about, 100)) },
+        component: std.json.encode(field),
+    }
+}
+
+/// A text field for a form.
+pub fn text_field(caption: str, custom_id: str, long: bool, required: bool, value: str) -> Component {
+    labelled(caption, "", Component {
+        kind: 4,
+        style: .Some(if long { 2 } else { 1 }),
+        custom_id: .Some(custom_id.clone()),
+        required: .Some(required),
+        max_length: .Some(if long { 4000 } else { 300 }),
+        value: if value.is_empty() { .None } else { .Some(value.clone()) },
+    })
+}
+
+/// A menu for a form.
+pub fn menu_field(caption: str, about: str, custom_id: str, required: bool, move options: Vec<SelectOption>) -> Component {
+    let menu = select(custom_id, if required { "Pick one" } else { "Leave it to Capy" }, move options)
+    menu.required = .Some(required)
+    labelled(caption, about, menu)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Modal { title: str, custom_id: str, components: Vec<Component> }
+
+/// At most `max` characters, ending in an ellipsis when something was cut. Discord counts
+/// characters where `len` counts bytes, so this never cuts through one.
+pub fn clip(text: str, max: u64) -> str {
+    let count: u64 = 0
+    let keep: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        if count + 1 == max { keep = at }
+        count += 1
+        at += std.text.from_scalar(c).len()
+    }
+    if count <= max { return text.clone() }
+    "${text[..keep]}\u{2026}"
+}

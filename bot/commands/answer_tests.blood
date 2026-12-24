@@ -1,0 +1,27 @@
+namespace bot
+
+test "a short answer is a line, a longer one a box" {
+    let (line, _) = layout(say("Stopped."))
+    assert line == [discord.text_block("Stopped.")]
+    let (card, files) = layout(say("### Title\nMore").with_buttons([go("Back", "home")]))
+    assert card.len() == 1 && card[0].kind == 17 && files.is_empty()
+    assert card[0].components.len() == 3
+}
+
+test "a full page of a list stays within what Discord allows" {
+    let items: Vec<Item> = [item("**${"t".repeat(120)}**\n-# working", "Open", "show:x") for _ in 0..PAGE]
+    let a = say("### Threads").with_items(move items)
+        .with_buttons([discord.select("in-project", "Project", [discord.SelectOption { label: "a", value: "b" }])])
+        .with_buttons([go("a", "1"), go("b", "2"), go("c", "3"), go("d", "4")])
+    let (made, _) = layout(a)
+    assert discord.weigh(made) <= 40
+}
+
+test "text that does not fit comes along as a file" {
+    let long = "a line of words\n".repeat(600)
+    let (made, files) = layout(say(long))
+    assert files.len() == 1 && files[0].name == "full.md" && files[0].data.len() == long.len()
+    let total: u64 = 0
+    for c in made[0].components { total += char_count(c.content ?? "") }
+    assert total <= 4000
+}

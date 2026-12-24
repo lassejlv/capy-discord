@@ -1,0 +1,131 @@
+/// What a command says back, and the small pieces of text most of them share.
+namespace bot
+
+/// One entry of a list, with the button that opens it.
+@derive(Eq, Show)
+pub struct Item { text: str, button: Option<discord.Component> = .None }
+
+pub fn item(text: str, button_label: str, id: str) -> Item {
+    Item { text: text.clone(), button: .Some(discord.button(.Secondary, button_label, id)) }
+}
+
+/// A reply to a command: text, then a list, then rows of buttons and menus. Handlers never count
+/// characters; `layout` makes it fit.
+@derive(Eq, Show)
+pub struct Answer {
+    text: str,
+    items: Vec<Item> = [],
+    rows: Vec<discord.Component> = [],
+    files: Vec<discord.File> = [],
+}
+
+pub fn say(text: str) -> Answer { Answer { text: text.clone() } }
+
+/// Adds a row of buttons, or one menu.
+pub fn Answer.with_buttons(move a: Answer, move buttons: Vec<discord.Component>) -> Answer {
+    if !buttons.is_empty() { a.rows.push(discord.row(move buttons)) }
+    a
+}
+
+pub fn Answer.with_items(move a: Answer, move items: Vec<Item>) -> Answer {
+    a.items = items
+    a
+}
+
+/// Says what was just done under a card that shows the result.
+pub fn Answer.noting(move a: Answer, note: str) -> Answer {
+    a.text = "${a.text.trim_end()}\n${muted(note)}"
+    a
+}
+
+/// A quiet button that leads somewhere else in the panel.
+pub fn go(label: str, id: str) -> discord.Component { discord.button(.Secondary, label, id) }
+
+/// How many entries of a list fit in one message, next to its menus and buttons.
+pub const PAGE: u64 = 8
+/// Discord's limit on text in one laid out message, less some room.
+priv const ROOM: u64 = 3800
+
+/// A text file attached to an answer.
+pub fn text_file(name: str, text: str) -> discord.File {
+    discord.File { name: name.clone(), content_type: "text/markdown; charset=utf-8", data: std.bytes.of_str(text) }
+}
+
+/// The components that show an answer, and the files that go with them. Text that does not fit
+/// ends early and comes along whole as a file.
+pub fn layout(a: Answer) -> (Vec<discord.Component>, Vec<discord.File>) {
+    let files = a.files.clone()
+    let taken: u64 = 0
+    for one in a.items { taken += char_count(one.text) }
+    let text = if a.text.trim().is_empty() && a.items.is_empty() { "Done." } else { a.text.clone() }
+    let inside: Vec<discord.Component> = []
+    let left = if taken < ROOM { ROOM - taken } else { 0 }
+    let parts = split_message(text)
+    let shown: u64 = 0
+    for part in parts {
+        let size = char_count(part)
+        if size > left { break }
+        left -= size
+        shown += 1
+        inside.push(discord.text_block(part))
+    }
+    if shown < parts.len() {
+        inside.push(discord.text_block(muted("The rest is in the file.")))
+        files.push(text_file("full.md", text))
+    }
+    if files.is_empty() && a.items.is_empty() && a.rows.is_empty() && parts.len() == 1 && !text.contains("\n") { return (inside, files) }
+    if !a.items.is_empty() { inside.push(discord.divider()) }
+    for one in a.items {
+        inside.push(if one.button is .Some(b) { discord.section(one.text, b) } else { discord.text_block(one.text) })
+    }
+    for f in files { inside.push(discord.file_block(f.name)) }
+    if !a.rows.is_empty() {
+        inside.push(discord.divider())
+        for r in a.rows { inside.push(r.clone()) }
+    }
+    ([discord.container(move inside)], files)
+}
+
+/// A reason a command cannot go on, in words for the person who ran it.
+@derive(Eq, Show)
+pub struct Refusal { why: str }
+
+pub fn refuse(why: str) -> Refusal { Refusal { why: why.clone() } }
+
+/// "3 hours ago", kept current by Discord itself.
+pub fn ago(iso: str) -> str { stamp(iso, "R") }
+
+/// A day in the reader's own language.
+pub fn day(iso: str) -> str { stamp(iso, "D") }
+
+priv fn stamp(iso: str, style: str) -> str {
+    let t = std.time.parse_rfc3339(iso) catch { std.Malformed { .. } => return iso.clone() }
+    "<t:${t.ns / 1_000_000_000}:$style>"
+}
+
+pub fn dollars(a: capy.Amount) -> str {
+    let .Some(v) = a.value() else { return "unlimited" }
+    "$$${std.text.fmt_f64_fixed(v, 2)}"
+}
+
+pub fn count_text(a: capy.Amount) -> str {
+    let v = a.value() ?? 0.0
+    if v >= 1_000_000.0 { return "${std.text.fmt_f64_fixed(v / 1_000_000.0, 1)}M" }
+    if v >= 10_000.0 { return "${std.text.fmt_f64_fixed(v / 1000.0, 0)}k" }
+    std.text.fmt_f64_fixed(v, 0)
+}
+
+pub fn size_text(bytes: f64) -> str {
+    if bytes >= 1048576.0 { return "${std.text.fmt_f64_fixed(bytes / 1048576.0, 1)} MB" }
+    "${std.text.fmt_f64_fixed(std.num.max(bytes / 1024.0, 1.0), 0)} kB"
+}
+
+/// Titles come from people and agents, so characters that would format them are escaped.
+pub fn plain(text: str) -> str {
+    discord.clip(text.replace("\n", " "), 120).replace("*", "\\*").replace("_", "\\_").replace("`", "'")
+}
+
+/// "1 thread", "2 threads".
+pub fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+pub fn yes_no(b: bool) -> str { if b { "yes" } else { "no" } }

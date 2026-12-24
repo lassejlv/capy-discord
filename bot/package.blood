@@ -1,0 +1,11 @@
+/// The bot: Capy in Discord.
+Package {
+    name: "bot"
+    version: "0.1.0"
+    entry: "bot.main"
+    deps: [
+        Dep { name: "discord", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "capy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

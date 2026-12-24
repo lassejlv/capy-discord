@@ -1,0 +1,230 @@
+/// The gateway protocol without its socket: text from Discord goes in, actions come out. Time and
+/// randomness are arguments, so every reconnect rule can be tested in a line.
+namespace discord.gateway
+
+/// Which events Discord should send.
+pub const GUILDS: u64 = 1 << 0
+pub const GUILD_MESSAGES: u64 = 1 << 9
+pub const DIRECT_MESSAGES: u64 = 1 << 12
+/// Privileged: switched on for the bot in Discord's developer portal.
+pub const MESSAGE_CONTENT: u64 = 1 << 15
+
+pub struct Config {
+    token: str,
+    intents: u64,
+    /// Shown under the bot's name.
+    activity: str = "",
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    Ready { user: discord.User, application_id: str },
+    Resumed,
+    MessageCreate(discord.Message),
+    MessageDelete { id: str, channel_id: str },
+    InteractionCreate(discord.Interaction),
+    ThreadUpdate(discord.Channel),
+    ChannelGone { id: str },
+    /// An event with no variant here.
+    Other(str),
+    /// An event this library should have read and could not.
+    Unreadable { name: str, why: str },
+}
+
+/// How to come back after a connection ends.
+@derive(Copy, Eq, Show)
+pub enum Restart { Resume, Fresh }
+
+@derive(Eq, Show)
+pub enum Action {
+    Send(str),
+    Emit(Event),
+    /// Drop the connection, wait, and open another.
+    Reconnect { how: Restart, wait_ms: u64 },
+}
+
+@derive(Eq, Show)
+pub struct Session {
+    priv seq: Option<u64> = .None,
+    priv id: str = "",
+    priv resume_url: str = "",
+    priv beat_every_ms: u64 = 0,
+    priv next_beat_ms: u64 = 0,
+    priv acked: bool = true,
+}
+
+pub fn Session.new() -> Session { Session {} }
+
+pub fn Session.can_resume(s: Session) -> bool { !s.id.is_empty() && s.seq is .Some(_) }
+
+/// Where the next connection goes: Discord names its own host for resuming.
+pub fn Session.url(s: Session, base: str) -> str {
+    let host = if s.can_resume() && !s.resume_url.is_empty() { s.resume_url.clone() } else { base.clone() }
+    "${host.trim_matches("/")}/?v=10&encoding=json"
+}
+
+pub fn Session.forget(mut s: Session) { s = Session.new() }
+
+@derive(std.Json)
+priv struct Envelope {
+    op: u64,
+    s: Option<u64> = .None,
+    t: Option<str> = .None,
+    @std.Json(raw: true) d: str = "null",
+}
+
+@derive(Copy, std.Json)
+priv struct Hello { heartbeat_interval: u64 }
+
+@derive(std.Json)
+priv struct Application { id: str }
+
+@derive(std.Json)
+priv struct Ready { session_id: str, resume_gateway_url: str, user: discord.User, application: Application }
+
+@derive(std.Json)
+priv struct Gone { id: str, channel_id: Option<str> = .None }
+
+@derive(std.Json)
+priv struct Properties { os: str, browser: str, device: str }
+
+@derive(std.Json)
+priv struct Activity { name: str, @std.Json(rename: "type") kind: u64, state: str }
+
+@derive(std.Json)
+priv struct Presence { since: Option<u64>, activities: Vec<Activity>, status: str, afk: bool }
+
+@derive(std.Json)
+priv struct Identify {
+    token: str,
+    intents: u64,
+    properties: Properties,
+    @std.Json(omit_empty: true) presence: Option<Presence>,
+}
+
+@derive(std.Json)
+priv struct Resume { token: str, session_id: str, seq: u64 }
+
+@derive(Copy, std.Json)
+priv struct Outgoing<T> { op: u64, d: T }
+
+priv fn identify(c: Config) -> str {
+    let presence: Option<Presence> = if c.activity.is_empty() { .None } else {
+        .Some(Presence {
+            since: .None,
+            activities: [Activity { name: c.activity.clone(), kind: 4, state: c.activity.clone() }],
+            status: "online",
+            afk: false,
+        })
+    }
+    let d = Identify {
+        token: c.token.clone(),
+        intents: c.intents,
+        properties: Properties { os: "linux", browser: "blood", device: "blood" },
+        presence,
+    }
+    std.json.encode(Outgoing<Identify> { op: 2, d })
+}
+
+priv fn Session.beat(mut s: Session, now_ms: u64) -> Action {
+    s.acked = false
+    s.next_beat_ms = now_ms + s.beat_every_ms
+    .Send(std.json.encode(Outgoing<Option<u64>> { op: 1, d: s.seq }))
+}
+
+/// When `tick` next has something to do. Zero until Discord has said hello.
+pub fn Session.next_beat_ms(s: Session) -> u64 { s.next_beat_ms }
+
+/// Sends the heartbeat when it is due. A heartbeat Discord never answered means the connection is
+/// dead even though the socket looks open.
+pub fn Session.tick(mut s: Session, now_ms: u64) -> Option<Action> {
+    if s.beat_every_ms == 0 || now_ms < s.next_beat_ms { return .None }
+    if !s.acked { return .Some(.Reconnect { how: .Resume, wait_ms: 0 }) }
+    .Some(s.beat(now_ms))
+}
+
+priv fn read_event(name: str, d: str) -> Event fails { std.json.Bad } {
+    match name {
+        "MESSAGE_CREATE" => .MessageCreate(std.json.decode<discord.Message>(d)?),
+        "INTERACTION_CREATE" => .InteractionCreate(std.json.decode<discord.Interaction>(d)?),
+        "MESSAGE_DELETE" => {
+            let gone = std.json.decode<Gone>(d)?
+            .MessageDelete { id: gone.id, channel_id: gone.channel_id ?? "" }
+        }
+        "THREAD_UPDATE" => .ThreadUpdate(std.json.decode<discord.Channel>(d)?),
+        "THREAD_DELETE" => .ChannelGone { id: std.json.decode<Gone>(d)?.id },
+        "CHANNEL_DELETE" => .ChannelGone { id: std.json.decode<Gone>(d)?.id },
+        "RESUMED" => .Resumed,
+        _ => .Other(name.clone()),
+    }
+}
+
+priv fn Session.dispatch(mut s: Session, name: str, d: str) -> Event {
+    try {
+        if name != "READY" { return read_event(name, d)? }
+        let ready = std.json.decode<Ready>(d)?
+        s.id = ready.session_id
+        s.resume_url = ready.resume_gateway_url
+        .Ready { user: ready.user, application_id: ready.application.id }
+    } catch { bad => .Unreadable { name: name.clone(), why: bad.format() } }
+}
+
+/// Handles one gateway payload. `random` is any number: it spreads the first heartbeat and the wait
+/// after an invalid session, as Discord asks.
+pub fn Session.receive(mut s: Session, c: Config, text: str, now_ms: u64, random: u64) -> Vec<Action>
+    fails { std.json.Bad }
+{
+    let m = std.json.decode<Envelope>(text)?
+    match m.op {
+        0 => {
+            if m.s is .Some(_) { s.seq = m.s }
+            [.Emit(s.dispatch(m.t ?? "", m.d))]
+        }
+        1 => [s.beat(now_ms)],
+        7 => [.Reconnect { how: .Resume, wait_ms: 0 }],
+        9 => {
+            if m.d == "true" { return [.Reconnect { how: .Resume, wait_ms: 0 }] }
+            [.Reconnect { how: .Fresh, wait_ms: 1000 + random % 4000 }]
+        }
+        10 => {
+            let every = std.num.max(std.json.decode<Hello>(m.d)?.heartbeat_interval, 1)
+            s.beat_every_ms = every
+            s.next_beat_ms = now_ms + random % every
+            s.acked = true
+            if s.can_resume() {
+                let d = Resume { token: c.token.clone(), session_id: s.id.clone(), seq: s.seq ?? 0 }
+                return [.Send(std.json.encode(Outgoing<Resume> { op: 6, d }))]
+            }
+            [.Send(identify(c))]
+        }
+        11 => {
+            s.acked = true
+            []
+        }
+        _ => [],
+    }
+}
+
+/// A refusal that trying again will not change.
+@derive(Copy, Eq, Show)
+pub enum Fatal { BadToken, Sharding, BadVersion, BadIntents, IntentNotAllowed }
+
+/// What a close code means for the next connection.
+pub fn after_close(code: u16) -> Restart fails { Fatal } {
+    match code {
+        4004 => fail .BadToken,
+        4010 | 4011 => fail .Sharding,
+        4012 => fail .BadVersion,
+        4013 => fail .BadIntents,
+        4014 => fail .IntentNotAllowed,
+        1000 | 1001 | 4003 | 4007 | 4009 => .Fresh,
+        _ => .Resume,
+    }
+}
+
+/// Seconds between attempts: 1, 2, 4 and so on to a minute, with up to a second added so that a
+/// fleet does not come back in step.
+pub fn backoff_ms(attempt: u64, random: u64) -> u64 {
+    if attempt == 0 { return 0 }
+    std.num.min(1000 << std.num.min(attempt - 1, 6), 60_000) + random % 1000
+}

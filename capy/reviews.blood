@@ -1,0 +1,184 @@
+/// Code reviews, their settings, rules and filters.
+namespace capy
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewReview {
+    repo: str,
+    pr_number: u64,
+    @std.Json(omit_empty: true) force_refresh: Option<bool> = .None,
+    @std.Json(omit_empty: true) source_thread_id: Option<str> = .None,
+    @std.Json(omit_empty: true) tier: Option<str> = .None,
+    @std.Json(omit_empty: true) model: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewStarted { request_id: str, thread_id: str, head_sha: str, adopted: bool }
+
+pub fn start_review(r: NewReview) -> ReviewStarted needs { Api } fails { Error } {
+    read<ReviewStarted>(send("POST", "/reviews", std.json.encode(r))?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Finding {
+    id: str,
+    severity: Option<str> = .None,
+    summary: str,
+    detail: Option<str> = .None,
+    file: Option<str> = .None,
+    line: Option<u64> = .None,
+    status: Option<str> = .None,
+    github_comment_url: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Round {
+    request_id: str,
+    status: str,
+    title: Option<str> = .None,
+    head_sha: str = "",
+    failure_message: Option<str> = .None,
+    findings: Vec<Finding> = [],
+}
+
+pub fn get_round(id: str) -> Round needs { Api } fails { Error } { read<Round>(get("/reviews/rounds/${seg(id)}")?)? }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PullReview { thread_id: str, rounds: Vec<Round> = [], findings: Vec<Finding> = [] }
+
+/// `.None` when Capy never reviewed the pull request.
+pub fn pull_review(repo: str, number: u64) -> Option<PullReview> needs { Api } fails { Error } {
+    let q = Query.new().with("repo", repo).with("prNumber", "$number")
+    read<Option<PullReview>>(get("/reviews/pulls${q.text}")?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FindingUpdate { finding_id: str, status: str, @std.Json(omit_empty: true) reason: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct FindingUpdates { repo: str, pr_number: u64, updates: Vec<FindingUpdate> }
+
+pub fn update_findings(repo: str, number: u64, updates: [FindingUpdate]) -> PullReview needs { Api } fails { Error } {
+    let body = std.json.encode(FindingUpdates { repo: repo.clone(), pr_number: number, updates: updates.to_vec() })
+    read<PullReview>(send("POST", "/reviews/findings/status", body)?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewSettings {
+    repo: str,
+    auto_review: str,
+    posting_threshold: str,
+    post_investigate: bool,
+    post_notes: bool,
+    post_status_check: bool,
+    can_configure: bool,
+}
+
+pub fn review_settings(repo: str) -> ReviewSettings needs { Api } fails { Error } {
+    let q = Query.new().with("repo", repo)
+    read<ReviewSettings>(get("/review-settings${q.text}")?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewSettingsChange {
+    repo: str,
+    @std.Json(omit_empty: true) auto_review: Option<str> = .None,
+    @std.Json(omit_empty: true) posting_threshold: Option<str> = .None,
+    @std.Json(omit_empty: true) post_investigate: Option<bool> = .None,
+    @std.Json(omit_empty: true) post_notes: Option<bool> = .None,
+    @std.Json(omit_empty: true) post_status_check: Option<bool> = .None,
+}
+
+pub fn configure_reviews(c: ReviewSettingsChange) -> ReviewSettings needs { Api } fails { Error } {
+    read<ReviewSettings>(send("PUT", "/review-settings", std.json.encode(c))?)?
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Scope { repo: Option<str> = .None, paths: Vec<str> = [] }
+
+@derive(Eq, Show, std.Json)
+pub struct Rule { id: str, body: str, scopes: Vec<Scope> = [], status: str = "active" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RuleList { rules: Vec<Rule>, next_cursor: Option<str> = .None }
+
+pub fn list_rules(repo: Option<str>) -> Vec<Rule> needs { Api } fails { Error } {
+    let q = Query.new().maybe("repo", repo).with("limit", "100")
+    read<RuleList>(get("/review-rules${q.text}")?)?.rules
+}
+
+@derive(std.Json)
+priv struct RuleReply { rule: Option<Rule> = .None }
+
+pub fn get_rule(id: str) -> Option<Rule> needs { Api } fails { Error } {
+    read<RuleReply>(get("/review-rules/${seg(id)}")?)?.rule
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuleFields {
+    @std.Json(omit_empty: true) body: Option<str> = .None,
+    @std.Json(omit_empty: true) scopes: Option<Vec<Scope>> = .None,
+    @std.Json(omit_empty: true) status: Option<str> = .None,
+}
+
+pub fn create_rule(f: RuleFields) needs { Api } fails { Error } { let _ = send("POST", "/review-rules", std.json.encode(f))? }
+
+pub fn update_rule(id: str, f: RuleFields) needs { Api } fails { Error } {
+    let _ = send("PATCH", "/review-rules/${seg(id)}", std.json.encode(f))?
+}
+
+pub fn delete_rule(id: str) needs { Api } fails { Error } { let _ = send("DELETE", "/review-rules/${seg(id)}", "")? }
+
+@derive(Eq, Show, std.Json)
+pub struct FilterCondition { field: str, @std.Json(rename: "not") negated: bool, values: Vec<str> }
+
+@derive(Eq, Show, std.Json)
+pub struct Filter { id: str, repo: Option<str> = .None, conditions: Vec<FilterCondition> = [] }
+
+@derive(std.Json)
+priv struct FilterList { rules: Vec<Filter> }
+
+pub fn list_filters() -> Vec<Filter> needs { Api } fails { Error } { read<FilterList>(get("/review-filters/rules")?)?.rules }
+
+@derive(std.Json)
+priv struct NewFilter { repo: Option<str>, conditions: Vec<FilterCondition> }
+
+/// No repository means every repository.
+pub fn create_filter(repo: Option<str>, move c: FilterCondition) -> Filter needs { Api } fails { Error } {
+    let body = std.json.encode(NewFilter { repo: repo.clone(), conditions: [c] })
+    read<Filter>(send("POST", "/review-filters/rules", body)?)?
+}
+
+pub fn delete_filter(id: str) needs { Api } fails { Error } { let _ = send("DELETE", "/review-filters/rules/${seg(id)}", "")? }
+
+@derive(Eq, Show, std.Json)
+pub struct IgnoredPaths { id: str, repo: Option<str> = .None, patterns: Vec<str> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct IgnoredList { ignore_paths: Vec<IgnoredPaths> }
+
+pub fn list_ignored_paths() -> Vec<IgnoredPaths> needs { Api } fails { Error } {
+    read<IgnoredList>(get("/review-filters/ignore-paths")?)?.ignore_paths
+}
+
+@derive(std.Json)
+priv struct NewIgnored { repo: Option<str>, patterns: Vec<str> }
+
+pub fn ignore_paths(repo: Option<str>, patterns: [str]) -> IgnoredPaths needs { Api } fails { Error } {
+    let body = std.json.encode(NewIgnored { repo: repo.clone(), patterns: patterns.to_vec() })
+    read<IgnoredPaths>(send("POST", "/review-filters/ignore-paths", body)?)?
+}
+
+pub fn delete_ignored_paths(id: str) needs { Api } fails { Error } {
+    let _ = send("DELETE", "/review-filters/ignore-paths/${seg(id)}", "")?
+}

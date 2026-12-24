@@ -1,0 +1,67 @@
+namespace bot
+
+test "every command fits what Discord accepts" {
+    for c in all_commands() {
+        assert c.name.len() <= 32 && char_count(c.description) <= 100 && c.options.len() <= 25
+        for o in c.options {
+            assert char_count(o.description) <= 100 && o.options.len() <= 25 && o.choices.len() <= 25
+            let optional_seen = false
+            for inner in o.options {
+                assert char_count(inner.description) <= 100
+                // Discord refuses a required option after an optional one.
+                if inner.required is .None { optional_seen = true } else { assert !optional_seen }
+            }
+        }
+    }
+}
+
+test "pull requests are read from both spellings" {
+    assert read_pull("a/b#12")?.number == 12
+    assert read_pull("https://github.com/a/b/pull/7/files")?.repo == "a/b"
+    assert (try read_pull("a/b")) is .Err(_)
+    assert (try read_pull("a#1")) is .Err(_)
+}
+
+test "changing a schedule never drops other triggers" {
+    let daily = capy.Trigger { kind: "schedule", cron: .Some("0 9 * * *"), timezone: .Some("UTC") }
+    let a = capy.Automation { id: "a", project_id: "p", name: "n", prompt: "x", triggers: [daily.clone()] }
+    assert reschedule(a, .None, .None)? is .None
+    assert reschedule(a, .Some("0 9 * * *"), .Some("UTC"))? is .None
+    assert reschedule(a, .Some("0 8 * * *"), .None)? == .Some([capy.on_schedule("0 8 * * *", "UTC")])
+    let both = capy.Automation { triggers: [daily, capy.Trigger { kind: "github", event: .Some("checks") }], ..a.clone() }
+    assert (try reschedule(both, .Some("0 8 * * *"), .None)) is .Err(_)
+}
+
+test "suggestions put names that start with the text first" {
+    let all = [discord.Choice { name: "Next termy", value: "1" }, discord.Choice { name: "Termy", value: "2" }, discord.Choice { name: "Frank", value: "3" }]
+    let found = matching(all, "term")
+    assert found.len() == 2 && found[0].value == "2"
+}
+
+priv fn press(user: str, custom_id: str) -> discord.Interaction {
+    discord.Interaction {
+        id: "70",
+        application_id: "9",
+        kind: discord.COMPONENT,
+        token: "tok",
+        guild_id: .Some("1"),
+        channel_id: .Some("5"),
+        member: .Some(discord.Member { user: .Some(discord.User { id: user.clone(), username: "u" }) }),
+        data: .Some(discord.InteractionData { custom_id: custom_id.clone() }),
+    }
+}
+
+test "a stranger's button press reaches Discord only, a guest's reaches Capy" {
+    provide { discord.Rest.Memory, capy.Api.Memory, std.sys.MemFs, std.sys.Clock.Test, Log.Quiet, Hub.Live, Drafts.Live, DefaultProject.Of(.None) } {
+        provide { Store.File("/bot.json", Memory {}), Catalog.Kept } {
+            let guests = Guests { people: ["7"], roles: [] }
+            on_interaction(press("66", "halt:jam_1"), guests)
+            assert capy.ApiScript.sent().is_empty()
+            assert discord.RestScript.sent()[0].body is .Json(json) && json.contains("not on this bot's list")
+
+            capy.ApiScript.answer("POST /threads/jam_1/interrupt", .Ok("{}"))
+            on_interaction(press("7", "halt:jam_1"), guests)
+            assert capy.ApiScript.sent()[0].path == "/threads/jam_1/interrupt"
+        }
+    }
+}

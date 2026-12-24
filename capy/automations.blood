@@ -1,0 +1,132 @@
+/// Automations: prompts that Capy runs on a schedule, on an event, or when asked.
+namespace capy
+
+/// Every trigger kind has its own fields; these are the ones shown in a list.
+@derive(Eq, Show, std.Json)
+pub struct Trigger {
+    @std.Json(rename: "type") kind: str,
+    cron: Option<str> = .None,
+    timezone: Option<str> = .None,
+    event: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Automation {
+    id: str,
+    project_id: str,
+    name: str,
+    description: Option<str> = .None,
+    prompt: str,
+    triggers: Vec<Trigger> = [],
+    enabled: bool = false,
+    deleted: bool = false,
+    updated_at: str = "",
+    webhook_url: Option<str> = .None,
+}
+
+pub fn list_automations(project: Option<str>, cursor: Option<str>) -> Page<Automation> needs { Api } fails { Error } {
+    let q = Query.new().maybe("projectId", project).with("limit", "50").maybe("cursor", cursor)
+    read<Page<Automation>>(get("/automations${q.text}")?)?
+}
+
+pub fn get_automation(id: str) -> Automation needs { Api } fails { Error } { read<Automation>(get("/automations/${seg(id)}")?)? }
+
+@derive(Eq, Show, std.Json)
+pub struct NewTrigger {
+    @std.Json(rename: "type") kind: str,
+    @std.Json(omit_empty: true) cron: Option<str> = .None,
+    @std.Json(omit_empty: true) timezone: Option<str> = .None,
+}
+
+pub fn on_schedule(cron: str, timezone: str) -> NewTrigger {
+    NewTrigger { kind: "schedule", cron: .Some(cron.clone()), timezone: .Some(timezone.clone()) }
+}
+
+pub fn on_webhook() -> NewTrigger { NewTrigger { kind: "incoming_webhook" } }
+
+/// What is left out of a change keeps its value.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AutomationFields {
+    @std.Json(omit_empty: true) request_id: Option<str> = .None,
+    @std.Json(omit_empty: true) project_id: Option<str> = .None,
+    @std.Json(omit_empty: true) name: Option<str> = .None,
+    @std.Json(omit_empty: true) description: Option<str> = .None,
+    @std.Json(omit_empty: true) prompt: Option<str> = .None,
+    @std.Json(omit_empty: true) triggers: Option<Vec<NewTrigger>> = .None,
+    @std.Json(omit_empty: true) model: Option<ModelChoice> = .None,
+    @std.Json(omit_empty: true) thread_mode: Option<str> = .None,
+}
+
+/// The answer carries `webhook_url` once, when a webhook trigger was added.
+pub fn create_automation(f: AutomationFields) -> Automation needs { Api } fails { Error } {
+    read<Automation>(send("POST", "/automations", std.json.encode(f))?)?
+}
+
+pub fn update_automation(id: str, f: AutomationFields) -> Automation needs { Api } fails { Error } {
+    read<Automation>(send("PATCH", "/automations/${seg(id)}", std.json.encode(f))?)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutomationAction { Enable, Disable, Delete, Restore }
+
+pub fn act_on_automation(id: str, action: AutomationAction) -> Automation needs { Api } fails { Error } {
+    let verb = match action {
+        .Enable => "enable",
+        .Disable => "disable",
+        .Delete => "delete",
+        .Restore => "restore",
+    }
+    read<Automation>(send("POST", "/automations/${seg(id)}/$verb", "")?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Run {
+    id: str,
+    status: str,
+    jam_id: Option<str> = .None,
+    failure: Option<str> = .None,
+    created_at: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RequestRef { request_id: str }
+
+pub fn trigger_automation(id: str, request: str) -> Run needs { Api } fails { Error } {
+    let body = std.json.encode(RequestRef { request_id: request.clone() })
+    read<Run>(send("POST", "/automations/${seg(id)}/trigger", body)?)?
+}
+
+pub fn list_runs(id: str, limit: u64) -> Vec<Run> needs { Api } fails { Error } {
+    read<Page<Run>>(get("/automations/${seg(id)}/runs?limit=$limit")?)?.items
+}
+
+pub fn cancel_run(id: str, run: str) -> Run needs { Api } fails { Error } {
+    read<Run>(send("POST", "/automations/${seg(id)}/runs/${seg(run)}/cancel", "")?)?
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Rotated { webhook_url: str }
+
+/// The old address stops working at once.
+pub fn rotate_webhook(id: str) -> str needs { Api } fails { Error } {
+    read<Rotated>(send("POST", "/automations/${seg(id)}/webhook/rotate", "")?)?.webhook_url
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Batch { id: str, status: str, event_count: u64 = 0, last_event_at: str = "", run_id: Option<str> = .None }
+
+pub fn list_batches(id: str) -> Vec<Batch> needs { Api } fails { Error } {
+    read<Page<Batch>>(get("/automations/${seg(id)}/batches?limit=20")?)?.items
+}
+
+/// Runs a collecting batch now, or drops it.
+pub fn settle_batch(id: str, batch: str, run: bool) -> Batch needs { Api } fails { Error } {
+    let verb = if run { "flush" } else { "cancel" }
+    read<Batch>(send("POST", "/automations/${seg(id)}/batches/${seg(batch)}/$verb", "")?)?
+}

@@ -1,0 +1,103 @@
+/// A thread as it happens: https://docs.capy.ai/api-reference/streaming
+namespace capy
+
+@derive(Eq, Show)
+pub enum Frame {
+    Status(str),
+    /// A finished transcript entry. `cursor` is where a later connection picks up.
+    Entry { cursor: str, message: Message },
+    RunStarted,
+    RunEnded,
+    /// The reply as it is written, in pieces that belong to one `call`.
+    Writing { call: str, text: str },
+    Using { call: str, text: str },
+    Beat,
+    Done,
+    /// The server ended the stream; the text is its code.
+    Closed(str),
+    Unknown(str),
+}
+
+@derive(std.Json)
+priv struct StatusData { status: str }
+
+@derive(std.Json)
+priv struct PhaseData { phase: str }
+
+@derive(std.Json)
+priv struct PieceData { @std.Json(rename: "callId") call: str, text: str }
+
+@derive(std.Json)
+priv struct ErrorData { code: str }
+
+pub fn read_frame(e: http.SseEvent) -> Frame fails { std.json.Bad } {
+    match e.event {
+        "status" => .Status(std.json.decode<StatusData>(e.data)?.status),
+        "transcript" => .Entry { cursor: e.id.clone(), message: std.json.decode<Message>(e.data)? },
+        "run" => if std.json.decode<PhaseData>(e.data)?.phase == "start" { .RunStarted } else { .RunEnded },
+        "assistant" => {
+            let p = std.json.decode<PieceData>(e.data)?
+            .Writing { call: p.call, text: p.text }
+        }
+        "tool_call" => {
+            let p = std.json.decode<PieceData>(e.data)?
+            .Using { call: p.call, text: p.text }
+        }
+        "heartbeat" => .Beat,
+        "done" => .Done,
+        "error" => .Closed(std.json.decode<ErrorData>(e.data)?.code),
+        _ => .Unknown(e.event.clone()),
+    }
+}
+
+/// Capy beats every 15 seconds, so a minute of silence means the connection is gone.
+priv const SILENCE_MS: u64 = 60_000
+
+/// Hands the frames in `bytes` to `on_frame`. False once it has had enough.
+priv fn feed(mut parser: http.SseParser, bytes: [u8], on_frame: |Frame| -> bool) -> bool fails { Error } {
+    let at: u64 = 0
+    loop {
+        let step = parser.step(bytes, mut at) catch { _ => fail .BadReply("the event stream broke off") }
+        let .Some(event) = step else { return true }
+        let frame = read_frame(event) catch { bad => fail .BadReply("${event.event}: ${bad.format()}") }
+        if !on_frame(frame) { return false }
+        continue
+    }
+}
+
+priv fn read_stream(move req: http.ClientRequest, after: Option<str>, on_frame: |Frame| -> bool)
+    needs { http.Client }
+    fails { Error }
+{
+    let timeout = http.ClientTimeout { total_ms: 0, idle_ms: SILENCE_MS, ..http.ClientTimeout.default() }
+    let ready = req.with_timeout(timeout).with_header("Accept", "text/event-stream") catch { _ => fail .Invalid("bad header") }
+    if after is .Some(id) {
+        ready = ready.with_header("Last-Event-ID", id) catch { _ => fail .Invalid("bad cursor") }
+    }
+    let opened = http.Client.open(ready) catch { e => fail .Network(e.describe()) }
+    let (status, _, body) = http.OpenedResponse.into_parts(move opened)
+    let outcome = try drain(status, mut body, on_frame)
+    body.close_quiet()
+    outcome?
+}
+
+priv fn drain(status: u16, mut body: http.BodyHandle, on_frame: |Frame| -> bool) needs { http.Client } fails { Error } {
+    let parser = http.SseParser.new()
+    let refusal = std.bytes.Bytes.new()
+    loop {
+        let chunk = http.Client.read_body(mut body, 16384) catch { e => fail .Network(e.describe()) }
+        if status == 200 {
+            if !feed(mut parser, chunk.data, on_frame)? { return }
+        } else {
+            refusal.push_bytes(chunk.data)
+        }
+        if chunk.done { break }
+        continue
+    }
+    if status != 200 { fail read_error(status.to_u64(), std.text.from_utf8_lossy(refusal.view_of())) }
+}
+
+/// Follows a thread until the run in progress ends. `after` skips what was already read.
+pub fn follow_run(thread: str, after: Option<str>, on_frame: |Frame| -> bool) needs { Api } fails { Error } {
+    Api.stream("/threads/${seg(thread)}/stream?until=run&frames=subagent", after, on_frame)?
+}

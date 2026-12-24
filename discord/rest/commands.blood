@@ -1,0 +1,102 @@
+/// Slash and right-click commands: how they are described, and how they are registered.
+namespace discord
+
+@derive(Copy, Eq, Show)
+pub enum OptionKind { Subcommand, Group, Text, Integer, Boolean, User, File }
+
+priv fn OptionKind.number(k: OptionKind) -> u64 {
+    match k {
+        .Subcommand => 1,
+        .Group => 2,
+        .Text => 3,
+        .Integer => 4,
+        .Boolean => 5,
+        .User => 6,
+        .File => 11,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CommandOption {
+    @std.Json(rename: "type") kind: u64,
+    name: str,
+    description: str,
+    @std.Json(omit_empty: true) required: Option<bool> = .None,
+    @std.Json(omit_empty: true) autocomplete: Option<bool> = .None,
+    @std.Json(omit_empty: true) choices: Vec<Choice> = [],
+    @std.Json(omit_empty: true) options: Vec<CommandOption> = [],
+    @std.Json(omit_empty: true) min_value: Option<u64> = .None,
+    @std.Json(omit_empty: true) max_value: Option<u64> = .None,
+}
+
+pub fn option(kind: OptionKind, name: str, description: str) -> CommandOption {
+    CommandOption { kind: kind.number(), name: name.clone(), description: clip(description, 100) }
+}
+
+pub fn CommandOption.needed(move o: CommandOption) -> CommandOption {
+    o.required = .Some(true)
+    o
+}
+
+/// Asks the bot for suggestions while the person types.
+pub fn CommandOption.suggested(move o: CommandOption) -> CommandOption {
+    o.autocomplete = .Some(true)
+    o
+}
+
+pub fn CommandOption.one_of(move o: CommandOption, values: [str]) -> CommandOption {
+    for v in values { o.choices.push(Choice { name: v.clone(), value: v.clone() }) }
+    o
+}
+
+pub fn CommandOption.between(move o: CommandOption, low: u64, high: u64) -> CommandOption {
+    o.min_value = .Some(low)
+    o.max_value = .Some(high)
+    o
+}
+
+pub fn subcommand(name: str, description: str, move options: Vec<CommandOption>) -> CommandOption {
+    CommandOption { options, ..option(.Subcommand, name, description) }
+}
+
+pub fn group(name: str, description: str, move options: Vec<CommandOption>) -> CommandOption {
+    CommandOption { options, ..option(.Group, name, description) }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Command {
+    @std.Json(rename: "type") kind: u64,
+    name: str,
+    @std.Json(omit_empty: true) description: str = "",
+    @std.Json(omit_empty: true) options: Vec<CommandOption> = [],
+    /// Where a global command shows: 0 in servers, 1 in DMs with the bot.
+    @std.Json(omit_empty: true) contexts: Option<Vec<u64>> = .None,
+}
+
+pub fn slash(name: str, description: str, move options: Vec<CommandOption>) -> Command {
+    Command { kind: 1, name: name.clone(), description: clip(description, 100), options }
+}
+
+/// An entry in the Apps menu of a message.
+pub fn message_command(name: str) -> Command { Command { kind: 3, name: name.clone() } }
+
+/// Replaces the commands of one server. They appear at once.
+pub fn put_guild_commands(application: str, guild: str, commands: [Command]) needs { Rest } fails { RestError } {
+    let _ = call("PUT", "/applications/$application/guilds/$guild/commands", json_body(commands.to_vec()))?
+}
+
+/// Replaces the commands every server and DM sees, including any another program registered.
+pub fn put_global_commands(application: str, commands: [Command]) needs { Rest } fails { RestError } {
+    let _ = call("PUT", "/applications/$application/commands", json_body(commands.to_vec()))?
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Application { id: str, name: str, owner: Option<User> = .None }
+
+/// The bot's own account.
+pub fn current_user() -> User needs { Rest } fails { RestError } { read<User>(call("GET", "/users/@me", .Empty)?)? }
+
+/// The application the token belongs to.
+pub fn current_application() -> Application needs { Rest } fails { RestError } {
+    read<Application>(call("GET", "/applications/@me", .Empty)?)?
+}

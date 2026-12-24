@@ -1,0 +1,186 @@
+/// The program: reads its settings, signs in, and keeps three kinds of worker busy. One thread
+/// holds the gateway, a few handle what people do, and the rest follow running threads.
+namespace bot
+
+priv const HANDLERS: u64 = 8
+priv const FOLLOWERS: u64 = 24
+
+/// The signed-in bot.
+priv struct Account { id: str, application: str, guests: Guests }
+
+priv fn sign_in(s: Settings) -> Account needs { discord.Rest, Log } fails { discord.RestError } {
+    let me = discord.current_user()?
+    let app = discord.current_application()?
+    let guests = Guests { people: s.people.clone(), roles: s.roles.clone() }
+    if guests.people.is_empty() && guests.roles.is_empty() {
+        if app.owner is .Some(owner) { guests.people.push(owner.id.clone()) }
+        Log.note("DISCORD_ALLOWED_USERS is empty, so only the bot's owner may use it")
+    }
+    Log.note("signed in as ${me.username} (${me.id})")
+    Account { id: me.id, application: app.id, guests }
+}
+
+/// Registers the commands. With a server set, they show there and in DMs with the bot; other
+/// servers it is in never see them.
+priv fn register(application: str, guild: Option<str>) needs { discord.Rest, Log } fails { discord.RestError } {
+    let commands = all_commands()
+    if guild is .Some(g) { discord.put_guild_commands(application, g, commands)? }
+    let contexts: Vec<u64> = if guild is .Some(_) { [1] } else { [0, 1] }
+    let everywhere = [discord.Command { contexts: .Some(contexts.clone()), ..c.clone() } for c in commands]
+    discord.put_global_commands(application, everywhere)?
+    Log.note("registered ${commands.len()} commands")
+}
+
+priv fn handle_event(e: discord.gateway.Event, me: Account)
+    needs { discord.Rest, capy.Api, http.Client, Store, Catalog, DefaultProject, Hub, Drafts, Log, std.sys.Clock }
+{
+    match e {
+        .MessageCreate(m) => if m.author.id != me.id { on_message(m, me.id, me.guests) },
+        .InteractionCreate(i) => on_interaction(i, me.guests),
+        .ChannelGone { id } => if Store.read().link(id) is .Some(_) { Store.change(.Remove { channel: id.clone() }) },
+        .Ready { user, .. } => Log.note("connected as ${user.username}"),
+        .Resumed => Log.note("resumed"),
+        .Unreadable { name, why } => Log.note("could not read $name: $why"),
+        .MessageDelete { .. } | .ThreadUpdate(_) | .Other(_) => (),
+    }
+}
+
+priv fn handle_forever(events: std.sync.Channel<discord.gateway.Event>, me: Account)
+    needs { discord.Rest, capy.Api, http.Client, Store, Catalog, DefaultProject, Hub, Drafts, Log, std.sys.Clock }
+{
+    while (try events.recv()).ok() is .Some(e) { handle_event(e, me) }
+}
+
+priv fn connect(s: Settings, intents: u64, events: std.sync.Channel<discord.gateway.Event>)
+    needs { Hub, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { discord.gateway.Fatal }
+{
+    let config = discord.gateway.Config { token: s.token.clone(), intents, activity: "Mention me to start a thread" }
+    discord.gateway.run(
+        config,
+        s.discord_gateway,
+        || -> bool { Hub.is_stopping() },
+        { move event => if events.try_send(move event) is .Err(_) { Log.note("too much at once, an event was dropped") } },
+        { why => Log.note("gateway: $why") },
+    )?
+}
+
+priv const INTENTS: u64 = discord.gateway.GUILDS | discord.gateway.GUILD_MESSAGES | discord.gateway.DIRECT_MESSAGES
+
+/// Holds the gateway until the program stops. Without permission to read messages it carries on
+/// with mentions, DMs and commands.
+priv fn hold_gateway(s: Settings, events: std.sync.Channel<discord.gateway.Event>)
+    needs { Hub, Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let outcome = try connect(s, INTENTS | discord.gateway.MESSAGE_CONTENT, events)
+    if outcome is .Err(.IntentNotAllowed) {
+        Log.note("Message Content Intent is off in the developer portal: replies in threads need a mention until it is on")
+        outcome = try connect(s, INTENTS, events)
+    }
+    if outcome is .Err(why) { Log.note("Discord refused the connection for good: ${std.text.show(why)}") }
+    Hub.stop()
+}
+
+priv fn work(n: u64, s: Settings, me: Account, events: std.sync.Channel<discord.gateway.Event>)
+    needs {
+        discord.Rest, capy.Api, http.Client, Store, Catalog, DefaultProject, Hub, Drafts, Log,
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    }
+{
+    if n == 0 {
+        hold_gateway(s, events)
+        std.sync.Channel.close(events)
+    } else if n == 1 {
+        watch_forever()
+    } else if n < 2 + HANDLERS {
+        handle_forever(events, me)
+    } else {
+        follow_forever()
+    }
+}
+
+/// Waits for SIGTERM, Ctrl-C, or the gateway giving up.
+priv fn wait_for_end(signals: std.sys.SignalWatcher) needs { Hub, Log, std.sys.Signals } fails { std.sys.IoError } {
+    while !Hub.is_stopping() {
+        if std.sys.Signals.wait(signals, .Some(500_000_000))? is .Some(_) {
+            Log.note("stopping")
+            Hub.stop()
+        }
+    }
+}
+
+priv fn serve(s: Settings) -> u8
+    needs {
+        discord.Rest, capy.Api, http.Client, Store, Catalog, DefaultProject, Hub, Drafts, Log, std.tasks.Tasks,
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals,
+    }
+    fails { discord.RestError, std.sys.IoError }
+{
+    let me = sign_in(s)?
+    register(me.application, s.guild)?
+    for link in Store.read().links { Hub.wake(link.channel) }
+    // Opened before any other thread exists: threads inherit which signals are held back, and one
+    // that does not would let SIGTERM end the program on the spot.
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    let events: std.sync.Channel<discord.gateway.Event> = std.sync.Channel.new(1000)
+    scope {
+        let crew = fork { std.tasks.for_n_unordered(2 + HANDLERS + FOLLOWERS, 2 + HANDLERS + FOLLOWERS) { n => work(n, s, me, events) } }
+        let waited = try wait_for_end(signals)
+        if waited is .Err(e) { Log.note("signals: ${std.text.show(e.kind)}") }
+        Hub.stop()
+        crew.join_ok()
+    }
+    std.sync.Channel.release(move events)
+    0
+}
+
+priv fn start(s: Settings) -> u8 needs { std.tasks.Tasks, http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, Log } {
+    let memory = load_memory(s.file) catch {
+        std.sys.IoError { kind, path } => {
+            Log.note("cannot read $path: ${std.text.show(kind)}")
+            return 1
+        }
+        std.Malformed { .. } | std.json.Bad { .. } => {
+            Log.note("${s.file} is damaged. Move it away to start fresh.")
+            return 1
+        }
+    }
+    provide {
+        discord.Rest.Live(s.discord_api.clone(), s.token.clone()), capy.Api.Live(s.capy_api.clone(), s.key.clone()),
+        Store.File(s.file.clone(), move memory), Catalog.Kept, DefaultProject.Of(s.project.clone()), Hub.Live, Drafts.Live,
+    } {
+        serve(s) catch {
+            discord.RestError.Refused { status: 401, .. } => {
+                Log.note("Discord doesn't accept DISCORD_TOKEN")
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                Log.note("$path: ${std.text.show(kind)}")
+                1
+            }
+            e => {
+                Log.note(e.describe())
+                1
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, Log.Stderr } {
+        std.sys.Process.ignore_sigpipe()
+        let settings = read_settings() catch {
+            MissingSetting { name } => {
+                Log.note("set $name, see .env.example")
+                return 2
+            }
+        }
+        // A plain address only ever means a test server on this machine.
+        let local = settings.discord_api.starts_with("http://")
+        // Connections are reused only while they are fresh: a server that closes an idle one at the
+        // moment it is picked up again would lose the request.
+        let config = http.ClientReactorConfig { allow_http: local, allow_private_ips: local, idle_pool_timeout_ms: 4000, ..http.ClientReactorConfig.default() }
+        provide { http.Client.Reactor(config) } { start(settings) }
+    }
+}

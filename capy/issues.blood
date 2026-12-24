@@ -1,0 +1,259 @@
+/// Issues, their comments, links, states and labels.
+namespace capy
+
+@derive(Eq, Show, std.Json)
+pub struct StateRef { id: str, name: str, @std.Json(rename: "type") kind: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Actor { kind: str, id: str, code: Option<str> = .None }
+
+@derive(Eq, Show, std.Json)
+pub struct LabelRef { id: str, name: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Issue {
+    id: str,
+    code: str,
+    project_id: str,
+    title: str,
+    state: StateRef,
+    priority: str,
+    due_at: Option<str> = .None,
+    visibility: str = "org",
+    assignees: Vec<Actor> = [],
+    labels: Vec<LabelRef> = [],
+    sub_issue_count: u64 = 0,
+    closed_sub_issue_count: u64 = 0,
+    open_blocker_count: u64 = 0,
+    updated_at: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PullRef { repo_full_name: str, number: u64, state: str }
+
+@derive(Eq, Show, std.Json)
+pub struct ThreadRef { id: str, code: Option<str> = .None }
+
+@derive(Eq, Show, std.Json)
+pub struct IssueFile { id: str, name: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct IssueDetail {
+    id: str,
+    code: str,
+    project_id: str,
+    title: str,
+    state: StateRef,
+    priority: str,
+    due_at: Option<str> = .None,
+    assignees: Vec<Actor> = [],
+    labels: Vec<LabelRef> = [],
+    description: str = "",
+    parent: Option<Issue> = .None,
+    sub_issues: Vec<Issue> = [],
+    pull_requests: Vec<PullRef> = [],
+    threads: Vec<ThreadRef> = [],
+    files: Vec<IssueFile> = [],
+}
+
+pub struct IssueFilter {
+    project: Option<str> = .None,
+    /// `open`, `closed` or `all`.
+    status: str = "open",
+    search: Option<str> = .None,
+    assignee: Option<str> = .None,
+    priority: Option<str> = .None,
+    label: Option<str> = .None,
+    limit: u64 = 15,
+    cursor: Option<str> = .None,
+}
+
+pub fn list_issues(f: IssueFilter) -> Page<Issue> needs { Api } fails { Error } {
+    let q = Query.new().maybe("projectId", f.project).with("status", f.status).maybe("search", f.search)
+        .maybe("assignee", f.assignee).maybe("priorities", f.priority).maybe("labelIds", f.label)
+        .with("order", "updated").with("direction", "desc").with("limit", "${f.limit}").maybe("cursor", f.cursor)
+    read<Page<Issue>>(get("/issues${q.text}")?)?
+}
+
+pub fn get_issue(code: str) -> IssueDetail needs { Api } fails { Error } { read<IssueDetail>(get("/issues/${seg(code)}")?)? }
+
+/// A link to a file on an issue that works for a few minutes without a key.
+pub fn issue_file_url(code: str, file: str) -> str needs { Api } fails { Error } {
+    read<Download>(get("/issues/${seg(code)}/files/${seg(file)}/download")?)?.url
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Assignee { kind: str, id: str }
+
+/// The fields of a new or changed issue. What is left out keeps its value.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct IssueFields {
+    @std.Json(omit_empty: true) project_id: Option<str> = .None,
+    @std.Json(omit_empty: true) title: Option<str> = .None,
+    @std.Json(omit_empty: true) description: Option<str> = .None,
+    @std.Json(omit_empty: true) state_id: Option<str> = .None,
+    @std.Json(omit_empty: true) priority: Option<str> = .None,
+    @std.Json(omit_empty: true) due_at: Option<str> = .None,
+    @std.Json(omit_empty: true) assignees: Option<Vec<Assignee>> = .None,
+    @std.Json(omit_empty: true) parent: Option<str> = .None,
+    @std.Json(omit_empty: true) label_ids: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true) visibility: Option<str> = .None,
+}
+
+pub fn create_issue(f: IssueFields) -> IssueDetail needs { Api } fails { Error } {
+    read<IssueDetail>(send("POST", "/issues", std.json.encode(f))?)?
+}
+
+pub fn update_issue(code: str, f: IssueFields) -> IssueDetail needs { Api } fails { Error } {
+    read<IssueDetail>(send("PATCH", "/issues/${seg(code)}", std.json.encode(f))?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Comment { id: str, author: Actor, body: str, created_at: str }
+
+pub fn list_comments(code: str) -> Vec<Comment> needs { Api } fails { Error } {
+    read<Page<Comment>>(get("/issues/${seg(code)}/comments")?)?.items
+}
+
+@derive(std.Json)
+priv struct NewComment { body: str }
+
+pub fn comment_on_issue(code: str, body: str) -> Comment needs { Api } fails { Error } {
+    read<Comment>(send("POST", "/issues/${seg(code)}/comments", std.json.encode(NewComment { body: body.clone() }))?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TimelineEvent {
+    kind: str,
+    actor: Option<Actor> = .None,
+    from: Option<str> = .None,
+    to: Option<str> = .None,
+    issue: Option<str> = .None,
+    pull_request: Option<str> = .None,
+    created_at: str,
+}
+
+pub fn issue_timeline(code: str) -> Vec<TimelineEvent> needs { Api } fails { Error } {
+    read<Page<TimelineEvent>>(get("/issues/${seg(code)}/timeline")?)?.items
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Relation { relation: str, issue: Issue }
+
+pub fn issue_relations(code: str) -> Vec<Relation> needs { Api } fails { Error } {
+    read<Page<Relation>>(get("/issues/${seg(code)}/relations?limit=50")?)?.items
+}
+
+@derive(std.Json)
+priv struct Relate { relation: str, issue: str }
+
+pub fn relate_issues(code: str, relation: str, other: str) -> IssueDetail needs { Api } fails { Error } {
+    let body = std.json.encode(Relate { relation: relation.clone(), issue: other.clone() })
+    read<IssueDetail>(send("POST", "/issues/${seg(code)}/relations", body)?)?
+}
+
+@derive(std.Json)
+priv struct Unrelate { issue: str }
+
+pub fn unrelate_issues(code: str, other: str) -> IssueDetail needs { Api } fails { Error } {
+    read<IssueDetail>(send("DELETE", "/issues/${seg(code)}/relations", std.json.encode(Unrelate { issue: other.clone() }))?)?
+}
+
+@derive(std.Json)
+priv struct Ref { @std.Json(rename: "ref") target: str }
+
+/// Links a pull request (`owner/repo#12` or its address) or a thread; `linked` false unlinks it.
+pub fn link_issue(code: str, target: str, linked: bool) -> IssueDetail needs { Api } fails { Error } {
+    let method = if linked { "POST" } else { "DELETE" }
+    read<IssueDetail>(send(method, "/issues/${seg(code)}/links", std.json.encode(Ref { target: target.clone() }))?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct State {
+    id: str,
+    name: str,
+    @std.Json(rename: "type") kind: str,
+    icon: str = "",
+    color: str = "",
+    is_default: bool = false,
+}
+
+pub fn list_states() -> Vec<State> needs { Api } fails { Error } { read<Page<State>>(get("/issue-states")?)?.items }
+
+@derive(Eq, Show, std.Json)
+pub struct StateFields {
+    @std.Json(omit_empty: true) name: Option<str> = .None,
+    @std.Json(omit_empty: true, rename: "type") kind: Option<str> = .None,
+    @std.Json(omit_empty: true) icon: Option<str> = .None,
+    @std.Json(omit_empty: true) color: Option<str> = .None,
+}
+
+pub fn create_state(f: StateFields) -> Vec<State> needs { Api } fails { Error } {
+    read<Page<State>>(send("POST", "/issue-states", std.json.encode(f))?)?.items
+}
+
+pub fn update_state(id: str, f: StateFields) -> Vec<State> needs { Api } fails { Error } {
+    read<Page<State>>(send("PATCH", "/issue-states/${seg(id)}", std.json.encode(f))?)?.items
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct MoveTo { @std.Json(omit_empty: true) move_to: Option<str> }
+
+pub fn delete_state(id: str, move_to: Option<str>) -> Vec<State> needs { Api } fails { Error } {
+    let body = std.json.encode(MoveTo { move_to: move_to.clone() })
+    read<Page<State>>(send("DELETE", "/issue-states/${seg(id)}", body)?)?.items
+}
+
+pub fn set_default_state(id: str) -> Vec<State> needs { Api } fails { Error } {
+    read<Page<State>>(send("PUT", "/issue-states/${seg(id)}/default", "")?)?.items
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct StateOrder { state_ids: Vec<str> }
+
+pub fn order_states(ids: [str]) -> Vec<State> needs { Api } fails { Error } {
+    read<Page<State>>(send("PUT", "/issue-states/order", std.json.encode(StateOrder { state_ids: ids.to_vec() }))?)?.items
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Label { id: str, name: str, color: str = "" }
+
+pub fn list_labels() -> Vec<Label> needs { Api } fails { Error } { read<Page<Label>>(get("/issue-labels?limit=200")?)?.items }
+
+@derive(Eq, Show, std.Json)
+pub struct LabelFields {
+    @std.Json(omit_empty: true) name: Option<str> = .None,
+    @std.Json(omit_empty: true) color: Option<str> = .None,
+}
+
+pub fn create_label(f: LabelFields) -> Label needs { Api } fails { Error } {
+    read<Label>(send("POST", "/issue-labels", std.json.encode(f))?)?
+}
+
+pub fn update_label(id: str, f: LabelFields) needs { Api } fails { Error } {
+    let _ = send("PATCH", "/issue-labels/${seg(id)}", std.json.encode(f))?
+}
+
+pub fn delete_label(id: str) needs { Api } fails { Error } { let _ = send("DELETE", "/issue-labels/${seg(id)}", "")? }
+
+@derive(Eq, Show, std.Json)
+pub struct Prefix { prefix: Option<str> = .None, effective: Option<str> = .None }
+
+@derive(std.Json)
+priv struct NewPrefix { prefix: Option<str> }
+
+pub fn get_prefix() -> Prefix needs { Api } fails { Error } { read<Prefix>(get("/issue-prefix")?)? }
+
+/// `.None` goes back to the prefix Capy picks.
+pub fn set_prefix(prefix: Option<str>) -> Prefix needs { Api } fails { Error } {
+    read<Prefix>(send("PUT", "/issue-prefix", std.json.encode(NewPrefix { prefix: prefix.clone() }))?)?
+}

@@ -1,0 +1,169 @@
+/// WebSocket frames (RFC 6455), as pure functions over bytes. `Decoder` takes whatever the socket
+/// delivered and answers whole messages, so nothing here knows about sockets.
+namespace discord.ws
+
+/// The largest message accepted. Discord's biggest payloads are a few megabytes.
+pub const MAX_MESSAGE: u64 = 16 * 1024 * 1024
+priv const MAX_CONTROL: u64 = 125
+
+@derive(Copy, Eq, Show)
+pub enum Opcode { Continuation, Text, Binary, Close, Ping, Pong }
+
+pub fn Opcode.code(op: Opcode) -> u8 {
+    match op {
+        .Continuation => 0,
+        .Text => 1,
+        .Binary => 2,
+        .Close => 8,
+        .Ping => 9,
+        .Pong => 10,
+    }
+}
+
+priv fn Opcode.from_code(code: u8) -> Option<Opcode> {
+    match code {
+        0 => .Some(.Continuation),
+        1 => .Some(.Text),
+        2 => .Some(.Binary),
+        8 => .Some(.Close),
+        9 => .Some(.Ping),
+        10 => .Some(.Pong),
+        _ => .None,
+    }
+}
+
+priv fn Opcode.is_control(op: Opcode) -> bool { op.code() >= 8 }
+
+/// What the peer did wrong. Every variant ends the connection.
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    ReservedBits,
+    UnknownOpcode(u8),
+    MaskedByServer,
+    BadControlFrame,
+    UnexpectedContinuation,
+    InterleavedMessage,
+    TooLarge(u64),
+    NotUtf8,
+}
+
+@derive(Eq, Show)
+pub enum Incoming {
+    Text(str),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong,
+    Close { code: u16, reason: str },
+}
+
+/// Appends one client frame. Clients always mask (RFC 6455 section 5.3).
+pub fn encode_into(mut out: std.bytes.Bytes, op: Opcode, payload: [u8], mask: [u8; 4]) {
+    out.push_byte(0x80 | op.code())
+    if payload.len < 126 {
+        out.push_byte(0x80 | payload.len.to_u8())
+    } else if payload.len <= 0xffff {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(payload.len.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(payload.len)
+    }
+    out.push_bytes(mask)
+    for i in 0..payload.len { out.push_byte(payload[i] ^ mask[i % 4]) }
+}
+
+/// The payload of a close frame.
+pub fn close_payload(code: u16, reason: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(code)
+    out.push_str(reason[..reason.floor_char_boundary(std.num.min(reason.len(), MAX_CONTROL - 2))])
+    out
+}
+
+/// Bytes in, messages out. Holds the unread tail of the stream and the fragments of a message
+/// that has not finished.
+pub struct Decoder {
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv at: u64 = 0,
+    priv partial: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv partial_op: Option<Opcode> = .None,
+}
+
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+pub fn Decoder.feed(mut d: Decoder, bytes: [u8]) {
+    if d.at > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(d.rx.view_of()[d.at..])
+        d.rx = rest
+        d.at = 0
+    }
+    d.rx.push_bytes(bytes)
+}
+
+@derive(Copy)
+priv struct Header { fin: bool, op: Opcode, start: u64, len: u64 }
+
+priv fn be(bytes: [u8], from: u64, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..count { n = (n << 8) | bytes[from + i].to_u64() }
+    n
+}
+
+priv fn header(bytes: [u8]) -> Option<Header> fails { ProtocolError } {
+    if bytes.len < 2 { return .None }
+    let first = bytes[0]
+    let second = bytes[1]
+    if first & 0x70 != 0 { fail .ReservedBits }
+    let .Some(op) = Opcode.from_code(first & 0x0f) else { fail .UnknownOpcode(first & 0x0f) }
+    if second & 0x80 != 0 { fail .MaskedByServer }
+    let fin = first & 0x80 != 0
+    let short = (second & 0x7f).to_u64()
+    if op.is_control() && (!fin || short > MAX_CONTROL) { fail .BadControlFrame }
+    let extra: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    if bytes.len < 2 + extra { return .None }
+    let len = if extra == 0 { short } else { be(bytes, 2, extra) }
+    if len > MAX_MESSAGE { fail .TooLarge(len) }
+    .Some(Header { fin, op, start: 2 + extra, len })
+}
+
+priv fn text_of(bytes: [u8]) -> str fails { ProtocolError } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .NotUtf8 }
+}
+
+priv fn close_of(bytes: [u8]) -> Incoming fails { ProtocolError } {
+    if bytes.len == 0 { return .Close { code: 1005, reason: "" } }
+    if bytes.len == 1 { fail .BadControlFrame }
+    .Close { code: be(bytes, 0, 2).to_u16(), reason: text_of(bytes[2..])? }
+}
+
+/// The next whole message, or `.None` until more bytes arrive.
+pub fn Decoder.next(mut d: Decoder) -> Option<Incoming> fails { ProtocolError } {
+    loop {
+        let .Some(h) = header(d.rx.view_of()[d.at..])? else { return .None }
+        let from = d.at + h.start
+        if d.rx.len() < from + h.len { return .None }
+        d.at = from + h.len
+        let to = d.at
+        match h.op {
+            .Ping => return .Some(.Ping(d.rx.view_of()[from..to].to_vec())),
+            .Pong => return .Some(.Pong),
+            .Close => return .Some(close_of(d.rx.view_of()[from..to])?),
+            .Continuation => if d.partial_op is .None { fail .UnexpectedContinuation },
+            .Text | .Binary => {
+                if d.partial_op is .Some(_) { fail .InterleavedMessage }
+                d.partial_op = .Some(h.op)
+                d.partial.clear()
+            }
+        }
+        if d.partial.len() + h.len > MAX_MESSAGE { fail .TooLarge(d.partial.len() + h.len) }
+        d.partial.push_bytes(d.rx.view_of()[from..to])
+        if h.fin {
+            let op = d.partial_op
+            d.partial_op = .None
+            if op is .Some(.Text) { return .Some(.Text(text_of(d.partial.view_of())?)) }
+            return .Some(.Binary(d.partial.view_of().to_vec()))
+        }
+        continue
+    }
+}

@@ -1,0 +1,89 @@
+namespace discord.gateway
+
+priv fn config() -> Config { Config { token: "secret", intents: GUILDS | MESSAGE_CONTENT } }
+
+priv const HELLO: str = "{\"t\":null,\"s\":null,\"op\":10,\"d\":{\"heartbeat_interval\":41250,\"_trace\":[]}}"
+priv const READY: str = "{\"t\":\"READY\",\"s\":1,\"op\":0,\"d\":{\"v\":10,\"session_id\":\"abc\",\"resume_gateway_url\":\"wss://resume.test\",\"user\":{\"id\":\"9\",\"username\":\"capy\",\"bot\":true},\"application\":{\"id\":\"9\",\"flags\":0}}}"
+
+priv fn ready_session() -> Session fails { std.json.Bad } {
+    let s = Session.new()
+    let _ = s.receive(config(), HELLO, 1000, 500)?
+    let _ = s.receive(config(), READY, 1100, 0)?
+    s
+}
+
+test "hello is answered with identify and starts the heartbeat" {
+    let s = Session.new()
+    let actions = s.receive(config(), HELLO, 1000, 500)?
+    assert actions.len() == 1
+    assert actions[0] is .Send(text) && text.starts_with("{\"op\":2,\"d\":{\"token\":\"secret\",\"intents\":32769,")
+    assert s.next_beat_ms() == 1500
+    assert s.tick(1499) is .None
+    assert s.tick(1500) == .Some(.Send("{\"op\":1,\"d\":null}"))
+    assert s.next_beat_ms() == 42750
+}
+
+test "a heartbeat without an answer drops the connection" {
+    let s = ready_session()?
+    assert s.tick(1500) == .Some(.Send("{\"op\":1,\"d\":1}"))
+    assert s.tick(42750) == .Some(.Reconnect { how: .Resume, wait_ms: 0 })
+    let _ = s.receive(config(), "{\"op\":11,\"d\":null}", 42800, 0)?
+    assert s.tick(42800) is .Some(Action.Send(_))
+}
+
+test "a known session resumes at the host Discord named" {
+    let s = ready_session()?
+    assert s.url("wss://gateway.discord.gg") == "wss://resume.test/?v=10&encoding=json"
+    let actions = s.receive(config(), HELLO, 5000, 0)?
+    assert actions == [Action.Send("{\"op\":6,\"d\":{\"token\":\"secret\",\"session_id\":\"abc\",\"seq\":1}}")]
+    s.forget()
+    assert !s.can_resume() && s.url("wss://gateway.discord.gg/") == "wss://gateway.discord.gg/?v=10&encoding=json"
+}
+
+test "an invalid session says whether it can be kept" {
+    let s = ready_session()?
+    assert s.receive(config(), "{\"op\":9,\"d\":true}", 0, 0)? == [Action.Reconnect { how: .Resume, wait_ms: 0 }]
+    assert s.receive(config(), "{\"op\":9,\"d\":false}", 0, 1234)? == [Action.Reconnect { how: .Fresh, wait_ms: 2234 }]
+    assert s.receive(config(), "{\"op\":7,\"d\":null}", 0, 0)? == [Action.Reconnect { how: .Resume, wait_ms: 0 }]
+}
+
+test "a message event reaches the bot" {
+    let s = ready_session()?
+    let wire = "{\"t\":\"MESSAGE_CREATE\",\"s\":2,\"op\":0,\"d\":{\"type\":0,\"id\":\"5\",\"channel_id\":\"6\",\"content\":\"<@9> hi\",\"author\":{\"id\":\"7\",\"username\":\"lasse\",\"global_name\":\"Lasse\"},\"mentions\":[{\"id\":\"9\",\"username\":\"capy\"}],\"attachments\":[],\"referenced_message\":null,\"embeds\":[],\"pinned\":false}}"
+    let actions = s.receive(config(), wire, 0, 0)?
+    assert actions[0] is .Emit(Event.MessageCreate(m)) && m.author.name() == "Lasse" && m.mentions_user("9") && m.is_from_person()
+}
+
+test "an event with a surprise in it is reported, not fatal" {
+    let s = ready_session()?
+    let actions = s.receive(config(), "{\"t\":\"MESSAGE_CREATE\",\"s\":3,\"op\":0,\"d\":{\"id\":5}}", 0, 0)?
+    assert actions[0] is .Emit(Event.Unreadable { name, .. }) && name == "MESSAGE_CREATE"
+    assert s.receive(config(), "{\"t\":\"TYPING_START\",\"s\":4,\"op\":0,\"d\":{}}", 0, 0)? == [Action.Emit(.Other("TYPING_START"))]
+}
+
+test "close codes" {
+    assert (try after_close(4004)) == .Err(.BadToken)
+    assert (try after_close(4014)) == .Err(.IntentNotAllowed)
+    assert after_close(4009)? == .Fresh && after_close(1006)? == .Resume && after_close(4000)? == .Resume
+}
+
+test "waits grow and stop at a minute" {
+    assert backoff_ms(0, 7) == 0 && backoff_ms(1, 0) == 1000 && backoff_ms(4, 0) == 8000 && backoff_ms(50, 0) == 60_000
+}
+
+test "a nested command reads as one path" {
+    let wire = "{\"id\":\"1\",\"application_id\":\"9\",\"type\":2,\"token\":\"t\",\"channel_id\":\"6\",\"member\":{\"user\":{\"id\":\"7\",\"username\":\"lasse\"},\"roles\":[\"r\"]},\"data\":{\"id\":\"2\",\"name\":\"issue\",\"type\":1,\"options\":[{\"name\":\"create\",\"type\":1,\"options\":[{\"name\":\"title\",\"type\":3,\"value\":\"Fix \\\"it\\\"\"},{\"name\":\"count\",\"type\":4,\"value\":3},{\"name\":\"private\",\"type\":5,\"value\":true,\"focused\":true}]}]}}"
+    let i = std.json.decode<discord.Interaction>(wire)?
+    let call = i.call()
+    assert call.path == "issue create"
+    assert call.find("title") == .Some("Fix \"it\"") && call.find("count") == .Some("3") && call.find("nope") is .None
+    assert call.focused() is .Some(o) && o.name == "private" && o.text() == "true"
+    assert i.by() is .Some(u) && u.id == "7"
+    assert i.roles() == ["r"]
+}
+
+test "a submitted modal answers with either kind of row" {
+    let wire = "{\"id\":\"1\",\"application_id\":\"9\",\"type\":5,\"token\":\"t\",\"data\":{\"custom_id\":\"ask\",\"components\":[{\"type\":18,\"component\":{\"type\":4,\"custom_id\":\"prompt\",\"value\":\"go\"}},{\"type\":1,\"components\":[{\"type\":4,\"custom_id\":\"title\",\"value\":\"T\"}]}]}}"
+    let i = std.json.decode<discord.Interaction>(wire)?
+    assert i.field("prompt") == .Some("go") && i.field("title") == .Some("T") && i.field("x") is .None
+}

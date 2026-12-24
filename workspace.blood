@@ -1,0 +1,8 @@
+/// `discord` is the library, `capy` the API client, and `bot` the program that joins them.
+Workspace {
+    toolchain: "0.0.19"
+    members: ["discord", "capy", "bot"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

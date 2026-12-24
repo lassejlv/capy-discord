@@ -1,0 +1,106 @@
+/// Keeps one gateway session alive: connects, beats, resumes, and hands over every event.
+namespace discord.gateway
+
+priv const CONNECT_NS: u64 = 20_000_000_000
+/// How often a quiet connection looks up to see whether it should stop.
+priv const GLANCE_NS: u64 = 500_000_000
+/// Any code but 1000 and 1001 keeps the session for a resume.
+priv const LEAVING_FOR_NOW: u16 = 4000
+
+priv enum Ended { Stopped, Again { how: Restart, wait_ms: u64, why: str } }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn random() -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? [0u8, 0, 0, 0]
+    let n: u64 = 0
+    for b in bytes { n = (n << 8) | b.to_u64() }
+    n
+}
+
+/// What to do about a connection that failed under us, as opposed to one Discord closed.
+priv fn lost(e: discord.ws.Error) -> Ended {
+    .Again { how: .Resume, wait_ms: 0, why: std.text.show(e) }
+}
+
+priv fn perform(mut c: discord.ws.Conn, move action: Action, on_event: |move Event| -> ()) -> Option<Ended>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    match move action {
+        .Send(text) => {
+            let sent = try c.send_text(text)
+            if sent is .Err(e) { .Some(lost(e)) } else { .None }
+        }
+        .Emit(event) => {
+            on_event(move event)
+            .None
+        }
+        .Reconnect { how, wait_ms } => .Some(.Again { how, wait_ms, why: "Discord asked for a new connection" }),
+    }
+}
+
+priv fn pump(mut c: discord.ws.Conn, mut s: Session, config: Config, stopping: || -> bool, on_event: |move Event| -> ()) -> Ended
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Fatal }
+{
+    loop {
+        if stopping() { return .Stopped }
+        if s.tick(now_ms()) is .Some(action) {
+            if perform(mut c, action.clone(), on_event) is .Some(ended) { return ended.clone() }
+        }
+        let got = try c.receive(std.sys.Clock.now() + GLANCE_NS)
+        match move got {
+            .Err(e) => return lost(e),
+            .Ok(.Some(.Text(text))) => {
+                let actions = s.receive(config, text, now_ms(), random()) catch { std.json.Bad { .. } => [] }
+                for action in move actions {
+                    if perform(mut c, move action, on_event) is .Some(ended) { return ended.clone() }
+                }
+            }
+            .Ok(.Some(.Close { code, reason })) => {
+                return .Again { how: after_close(code)?, wait_ms: 0, why: "closed with $code $reason" }
+            }
+            .Ok(_) => (),
+        }
+        continue
+    }
+}
+
+priv fn connect_once(mut s: Session, config: Config, base: str, stopping: || -> bool, on_event: |move Event| -> ()) -> Ended
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Fatal }
+{
+    let c = discord.ws.Conn.open(s.url(base), std.sys.Clock.now() + CONNECT_NS) catch { e => return lost(e) }
+    let ended = try pump(mut c, mut s, config, stopping, on_event)
+    c.close(if ended is .Ok(.Stopped) { 1000 } else { LEAVING_FOR_NOW })
+    ended?
+}
+
+priv fn pause(ms: u64, stopping: || -> bool) needs { std.sys.Clock } {
+    let until = now_ms() + ms
+    while !stopping() && now_ms() < until { std.sys.Clock.sleep(std.time.millis(100)) }
+}
+
+/// Runs until `stopping` answers true, or until Discord refuses in a way that waiting cannot fix.
+/// `on_event` runs on this thread: hand the event to a worker and return, or heartbeats fall behind.
+pub fn run(config: Config, base: str, stopping: || -> bool, on_event: |move Event| -> (), on_note: |str| -> ())
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Fatal }
+{
+    let s = Session.new()
+    let attempt: u64 = 0
+    while !stopping() {
+        let began = now_ms()
+        match connect_once(mut s, config, base, stopping, on_event)? {
+            .Stopped => return,
+            .Again { how, wait_ms, why } => {
+                on_note(why)
+                if how is .Fresh { s.forget() }
+                attempt = if now_ms() - began > 60_000 { 0 } else { attempt + 1 }
+                // A connection that cannot even open may be asking a resume host that is gone.
+                if attempt == 4 { s.forget() }
+                pause(std.num.max(wait_ms, backoff_ms(attempt, random())), stopping)
+            }
+        }
+    }
+}

@@ -1,0 +1,63 @@
+/// Captains: long-lived agents that run a crew of threads. A Captain is a thread too, so messages
+/// and streams go through the calls in `threads.blood`.
+namespace capy
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Captain {
+    id: str,
+    name: str,
+    status: str,
+    project_id: Option<str> = .None,
+    description: Option<str> = .None,
+    crew_count: Option<u64> = .None,
+    crew_needs_you: Option<u64> = .None,
+    needs_you: Option<bool> = .None,
+    ask: Option<Ask> = .None,
+    last_model_id: Option<str> = .None,
+    last_activity_at: Option<str> = .None,
+    usage: Option<Totals> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewCaptain {
+    request_id: str,
+    name: str,
+    @std.Json(omit_empty: true) project_id: Option<str> = .None,
+    @std.Json(omit_empty: true) brief: Option<str> = .None,
+    @std.Json(omit_empty: true) model: Option<ModelChoice> = .None,
+    @std.Json(omit_empty: true) author_id: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Digest { path: Option<str> = .None, markdown: Option<str> = .None, updated_at: Option<str> = .None }
+
+pub fn list_captains() -> Page<Captain> needs { Api } fails { Error } { read<Page<Captain>>(get("/captains?limit=100")?)? }
+
+pub fn get_captain(id: str) -> Captain needs { Api } fails { Error } { read<Captain>(get("/captains/${seg(id)}")?)? }
+
+pub fn create_captain(c: NewCaptain) -> Captain needs { Api } fails { Error } {
+    read<Captain>(send("POST", "/captains", std.json.encode(c))?)?
+}
+
+pub fn captain_digest(id: str) -> Digest needs { Api } fails { Error } { read<Digest>(get("/captains/${seg(id)}/digest")?)? }
+
+pub fn captain_crew(id: str) -> Vec<Thread> needs { Api } fails { Error } {
+    read<Page<Thread>>(get("/captains/${seg(id)}/crew")?)?.items
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Recruit { thread_id: str, confirm_access: bool }
+
+/// `confirm` accepts a change to who can see the thread, which Capy otherwise refuses once.
+pub fn add_crew(captain: str, thread: str, confirm: bool) -> Thread needs { Api } fails { Error } {
+    let body = std.json.encode(Recruit { thread_id: thread.clone(), confirm_access: confirm })
+    read<Thread>(send("POST", "/captains/${seg(captain)}/crew", body)?)?
+}
+
+pub fn remove_crew(captain: str, thread: str) -> Thread needs { Api } fails { Error } {
+    read<Thread>(send("DELETE", "/captains/${seg(captain)}/crew/${seg(thread)}", "")?)?
+}

@@ -1,0 +1,350 @@
+/// Mirrors a run into Discord. While Capy works, one muted line at the bottom of the channel says
+/// what it is doing or shows the reply as it is written; the finished reply takes its place.
+namespace bot
+
+/// Discord allows about five edits in five seconds for each channel.
+priv const EDIT_EVERY_MS: u64 = 1500
+/// Messages the bot sent to Capy carry a key that starts like this, so they are not echoed back.
+pub const OWN_KEY: str = "discord-"
+
+priv const WORTH_SHOWING: u64 = 60
+
+/// What the channel shows while a run lasts.
+@derive(Eq, Show)
+pub struct Live {
+    /// The message being edited.
+    message: Option<str> = .None,
+    shown: str = "",
+    want: str = "",
+    call: str = "",
+    writing: str = "",
+    edited_ms: u64 = 0,
+    /// The opening message is already in Discord, above the thread.
+    opening: bool = false,
+}
+
+/// What one frame asks of Discord.
+@derive(Eq, Show)
+pub enum Effect {
+    /// Bring the live line up to date.
+    Show,
+    /// Remove the live line.
+    Clear,
+    Reply(capy.Message),
+    /// Something a person wrote in Capy itself.
+    Echo { name: str, text: str },
+    Seen(str),
+}
+
+pub fn muted(text: str) -> str { "-# ${discord.clip(text.replace("\n", " "), 180)}" }
+
+priv fn preview(text: str) -> str {
+    let parts = split_message(to_discord(text))
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// The screen after `frame`, and what to do about it.
+pub fn Live.on(mut l: Live, frame: capy.Frame) -> Vec<Effect> {
+    match frame {
+        .RunStarted | .Status("working") => {
+            if l.want.is_empty() { l.want = muted("Capy is thinking") }
+            [Effect.Show]
+        }
+        .Using { text, .. } => {
+            l.want = muted(plain(text))
+            [Effect.Show]
+        }
+        .Writing { call, text } => {
+            if l.call != call {
+                l.call = call.clone()
+                l.writing = ""
+            }
+            l.writing.push(text)
+            // The first few words say less than what the line showed before them.
+            if l.writing.len() >= WORTH_SHOWING { l.want = preview(l.writing) }
+            [Effect.Show]
+        }
+        .Entry { cursor, message } => {
+            let out: Vec<Effect> = []
+            match message.source {
+                "assistant" => {
+                    l.writing = ""
+                    l.want = muted("Capy is thinking")
+                    out.push(.Reply(message.clone()))
+                }
+                "user" => {
+                    let own = l.opening || (message.client_key ?? "").starts_with(OWN_KEY)
+                    l.opening = false
+                    if !own { out.push(.Echo { name: (message.author_name ?? "Someone").clone(), text: message.text.clone() }) }
+                }
+                _ => (),
+            }
+            if !cursor.is_empty() { out.push(.Seen(cursor.clone())) }
+            out
+        }
+        .RunEnded | .Done => {
+            l.want = ""
+            [Effect.Clear]
+        }
+        .Beat => if l.want.is_empty() { [] } else { [Effect.Show] },
+        .Status(_) | .Closed(_) | .Unknown(_) => [],
+    }
+}
+
+priv fn ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The live line, with a way to stop what it describes.
+priv fn live_message(text: str, thread: str) -> discord.NewMessage {
+    discord.NewMessage {
+        components: [discord.row([discord.button(.Secondary, "Stop", "halt:$thread")])],
+        flags: discord.NO_EMBEDS | discord.SILENT,
+        ..discord.text_message(text)
+    }
+}
+
+priv fn draw(mut l: Live, channel: str, thread: str) needs { discord.Rest, std.sys.Clock } fails { discord.RestError } {
+    if l.want == l.shown || l.want.is_empty() { return }
+    let now = ms()
+    if l.message is .Some(id) {
+        if now < l.edited_ms + EDIT_EVERY_MS { return }
+        discord.edit_message(channel, id, live_message(l.want, thread))?
+    } else {
+        l.message = .Some(discord.create_message(channel, live_message(l.want, thread))?.id)
+    }
+    l.shown = l.want.clone()
+    l.edited_ms = ms()
+}
+
+priv fn erase(mut l: Live, channel: str) needs { discord.Rest } fails { discord.RestError } {
+    let old = l.message.clone()
+    l.message = .None
+    l.shown = ""
+    if old is .Some(id) { discord.delete_message(channel, id)? }
+}
+
+/// Fetches what the agent delivered. Files Discord would refuse are named instead.
+priv fn collect(thread: str, delivered: [capy.Delivered]) -> (Vec<discord.File>, Vec<str>)
+    needs { capy.Api, http.Client, Log }
+{
+    let files: Vec<discord.File> = []
+    let left: Vec<str> = []
+    let total: f64 = 0.0
+    for d in delivered {
+        let name = d.file.name.clone()
+        total += d.file.size_bytes
+        if total > discord.MAX_UPLOAD.to_f64() || files.len() == 10 {
+            left.push("$name (${size_text(d.file.size_bytes)}) is too large for Discord. It's in the Capy thread.")
+            continue
+        }
+        let data = try { Option<Vec<u8>>.Some(download(capy.file_url(thread, d.file.file_id)?)?) } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None,
+            e => {
+                Log.note("file ${d.file.file_id}: ${e.describe()}")
+                .None
+            }
+        }
+        let .Some(bytes) = data else {
+            left.push("$name could not be fetched. It's in the Capy thread.")
+            continue
+        }
+        files.push(discord.File { name, content_type: d.file.media_type.clone(), data: bytes })
+    }
+    (files, left)
+}
+
+/// The bytes behind a link that needs no key.
+pub fn download(url: str) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
+    http.Client.execute(http.ClientRequest.get(url).with_max_response_bytes(MAX_FETCH))?.filter_status_ok()?.body
+}
+
+/// The largest file carried between Discord and Capy.
+pub const MAX_FETCH: u64 = 50 * 1024 * 1024
+
+priv fn post_reply(channel: str, thread: str, m: capy.Message)
+    needs { discord.Rest, capy.Api, http.Client, Log }
+    fails { discord.RestError }
+{
+    let parts = split_message(to_discord(m.text))
+    let (files, left) = collect(thread, m.attachments ?? [])
+    for line in left { parts.push(muted(line)) }
+    if parts.is_empty() && files.is_empty() { return }
+    if parts.is_empty() { parts.push("") }
+    let last = parts.len() - 1
+    for i in 0..parts.len() {
+        if i == last && !files.is_empty() {
+            let _ = discord.create_message_with_files(channel, discord.text_message(parts[i]), files.clone())?
+        } else {
+            let _ = discord.create_message(channel, discord.text_message(parts[i]))?
+        }
+    }
+}
+
+priv fn quote(name: str, text: str) -> str {
+    let lines = [("> $line") for line in discord.clip(text, 1200).lines()]
+    "${muted("${plain(name)} in Capy")}\n${std.text.join(lines, "\n")}"
+}
+
+priv fn perform_effect(mut l: Live, channel: str, thread: str, e: Effect)
+    needs { discord.Rest, capy.Api, http.Client, Store, Log, std.sys.Clock }
+    fails { discord.RestError }
+{
+    match e {
+        .Show => draw(mut l, channel, thread)?,
+        .Clear => erase(mut l, channel)?,
+        .Reply(m) => {
+            post_reply(channel, thread, m)?
+            erase(mut l, channel)?
+        }
+        .Echo { name, text } => { let _ = discord.create_message(channel, discord.text_message(quote(name, text)))? }
+        .Seen(cursor) => Store.change(.Seen { channel: channel.clone(), cursor: cursor.clone() }),
+    }
+}
+
+/// Whether Discord says the channel is gone for the bot, rather than busy.
+priv fn is_gone(e: discord.RestError) -> bool {
+    match e {
+        .Refused { code, .. } => code == 10003 || code == 50001 || code == 50013 || code == 50083,
+        _ => false,
+    }
+}
+
+/// How a followed run came to its end here.
+@derive(Copy, Eq, Show)
+priv enum Finish { Ended, LostStream, ChannelGone }
+
+/// Shows one frame. Answers false when the channel can no longer be written to.
+priv fn show_frame(mut l: Live, link: Link, frame: capy.Frame) -> bool
+    needs { discord.Rest, capy.Api, http.Client, Store, Log, std.sys.Clock }
+{
+    for effect in l.on(frame) {
+        perform_effect(mut l, link.channel, link.thread, effect) catch {
+            e => {
+                Log.note("follow ${link.thread}: ${e.describe()}")
+                if is_gone(e) { return false }
+                // The live line was deleted by hand: start a new one next time.
+                l.message = .None
+            }
+        }
+    }
+    true
+}
+
+/// Follows one run of the link's thread to its end.
+priv fn follow_link(link: Link) -> Finish
+    needs { discord.Rest, capy.Api, http.Client, Store, Hub, Log, std.sys.Clock }
+{
+    let live = Live { opening: link.cursor is .None }
+    let reachable = true
+    let finish = try {
+        capy.follow_run(link.thread, link.cursor) { frame =>
+            reachable = show_frame(mut live, link, frame)
+            reachable && !Hub.is_stopping()
+        }?
+        Finish.Ended
+    } catch {
+        e => {
+            Log.note("follow ${link.thread}: ${e.describe()}")
+            Finish.LostStream
+        }
+    }
+    if !reachable { return .ChannelGone }
+    erase(mut live, link.channel) catch { e => Log.note("erase in ${link.channel}: ${e.describe()}") }
+    finish
+}
+
+/// After a run: passes on a question Capy is stuck on, and says so when the run failed.
+priv fn settle(link: Link) -> str needs { discord.Rest, capy.Api, Store, Log } {
+    let t = capy.get_thread(link.thread) catch {
+        e => {
+            Log.note("status ${link.thread}: ${e.describe()}")
+            return ""
+        }
+    }
+    let line = attention(link, t)
+    if line is .Some((key, text)) {
+        Store.change(.Asked { channel: link.channel.clone(), key: key.clone() })
+        let mentions = discord.AllowedMentions { users: [link.owner.clone()] }
+        let sent = try discord.create_message(link.channel, discord.NewMessage { allowed_mentions: mentions, ..discord.text_message(text) })
+        if sent is .Err(e) { Log.note("ask ${link.thread}: ${e.describe()}") }
+    }
+    t.status.clone()
+}
+
+/// What the owner should be told, with a key that keeps it from being said twice.
+pub fn attention(link: Link, t: capy.Thread) -> Option<(str, str)> {
+    if t.ask is .Some(ask) {
+        if ask.key == link.asked { return .None }
+        let text = discord.clip((ask.text ?? "").clone(), 1500)
+        if ask.kind == "conversation" { return .Some((ask.key.clone(), "<@${link.owner}> Capy needs an answer: $text")) }
+        return .Some((ask.key.clone(), "<@${link.owner}> Capy needs something only the app can take: $text\n${muted("Open the thread at https://capy.ai/threads")}"))
+    }
+    if t.status == "failed" {
+        let key = "failed ${t.last_activity_at ?? ""}"
+        if key == link.asked { return .None }
+        return .Some((key, "Capy hit an error and stopped. Send a message to try again."))
+    }
+    .None
+}
+
+/// Follows the channel's thread until it rests.
+priv fn follow_channel(channel: str)
+    needs { discord.Rest, capy.Api, http.Client, Store, Hub, Log, std.sys.Clock }
+{
+    while Store.read().link(channel) is .Some(link) {
+        let finish = follow_link(link)
+        if finish is .ChannelGone {
+            Log.note("unlinked $channel: Discord no longer lets the bot in")
+            Store.change(.Remove { channel: channel.clone() })
+        }
+        if finish is .ChannelGone || Hub.is_stopping() { return }
+        if settle(Store.read().link(channel) ?? link) != "working" { return }
+        // The run a message starts may be a moment behind it, and a lost stream needs a pause.
+        std.sys.Clock.sleep(std.time.millis(if finish is .LostStream { 4000 } else { 700 }))
+    }
+}
+
+/// One follower: takes channels from the hub until the program stops.
+pub fn follow_forever()
+    needs { discord.Rest, capy.Api, http.Client, Store, Hub, Log, std.sys.Clock }
+{
+    while Hub.next() is .Some(channel) {
+        follow_channel(channel)
+        while Hub.done(channel) { follow_channel(channel) }
+    }
+}
+
+priv const MINUTE_S: i64 = 60
+
+/// How long to leave a quiet thread before looking at it again: work that wakes by itself is
+/// usually recent.
+pub fn look_every_s(quiet_s: i64) -> i64 {
+    if quiet_s < 60 * MINUTE_S { 20 } else if quiet_s < 24 * 60 * MINUTE_S { 2 * MINUTE_S } else { 15 * MINUTE_S }
+}
+
+priv fn seconds_since(iso: str, now: std.time.Timestamp) -> i64 {
+    let t = std.time.parse_rfc3339(iso) catch { std.Malformed { .. } => return 0 }
+    (now.ns - t.ns) / 1_000_000_000
+}
+
+/// Notices runs that nobody in Discord started: a finished CI run, a timer, a message written in
+/// the app.
+pub fn watch_forever() needs { capy.Api, Store, Hub, Log, std.sys.Clock } {
+    let due: Map<str, i64> = Map.new()
+    while !Hub.is_stopping() {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let now = std.sys.Clock.wall()
+        let now_s = now.ns / 1_000_000_000
+        for link in Store.read().links {
+            if now_s < (due.lookup(link.channel) ?? 0) || Hub.is_following(link.channel) || Hub.is_stopping() { continue }
+            let t = capy.get_thread(link.thread) catch {
+                e => {
+                    Log.note("watch ${link.thread}: ${e.describe()}")
+                    due.insert(link.channel.clone(), now_s + 5 * MINUTE_S)
+                    continue
+                }
+            }
+            due.insert(link.channel.clone(), now_s + look_every_s(seconds_since(t.last_activity_at ?? t.created_at, now)))
+            if t.status == "working" || attention(link, t) is .Some(_) { Hub.wake(link.channel) }
+        }
+    }
+}

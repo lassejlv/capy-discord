@@ -1,0 +1,53 @@
+/// What the program is told through its environment.
+namespace bot
+
+pub struct Settings {
+    token: str,
+    key: str,
+    /// The server that gets the commands. Without one, every server the bot is in does.
+    guild: Option<str>,
+    people: Vec<str>,
+    roles: Vec<str>,
+    project: Option<str>,
+    /// Where links and preferences are kept.
+    file: str,
+    /// Other addresses, for a test server.
+    discord_api: str,
+    discord_gateway: str,
+    capy_api: str,
+}
+
+pub struct MissingSetting { name: str }
+
+priv fn required(name: str) -> str needs { std.sys.Env } fails { MissingSetting } {
+    std.sys.Env.var_non_empty(name) ?? fail MissingSetting { name: name.clone() }
+}
+
+/// Reads "1, 2,3" as three ids.
+pub fn read_list(text: str) -> Vec<str> {
+    [part.trim() for part in text.split(",") if !part.trim().is_empty()]
+}
+
+pub fn read_settings() -> Settings needs { std.sys.Env } fails { MissingSetting } {
+    Settings {
+        token: required("DISCORD_TOKEN")?,
+        key: required("CAPY_API_KEY")?,
+        guild: std.sys.Env.var_non_empty("DISCORD_GUILD_ID"),
+        people: read_list(std.sys.Env.var("DISCORD_ALLOWED_USERS") ?? ""),
+        roles: read_list(std.sys.Env.var("DISCORD_ALLOWED_ROLES") ?? ""),
+        project: std.sys.Env.var_non_empty("CAPY_PROJECT"),
+        file: std.sys.Env.var_non_empty("BOT_DATA") ?? "data/bot.json",
+        discord_api: std.sys.Env.var_non_empty("DISCORD_API") ?? discord.API.clone(),
+        discord_gateway: std.sys.Env.var_non_empty("DISCORD_GATEWAY") ?? "wss://gateway.discord.gg",
+        capy_api: std.sys.Env.var_non_empty("CAPY_API") ?? capy.API.clone(),
+    }
+}
+
+/// Who may use the bot. Everyone who may can spend the organization's credits, so nobody is let in
+/// by default.
+@derive(Eq, Show)
+pub struct Guests { people: Vec<str>, roles: Vec<str> }
+
+pub fn Guests.allow(g: Guests, user: str, roles: [str]) -> bool {
+    g.people.contains(user) || roles.any({ r => g.roles.contains(r) })
+}

@@ -1,0 +1,256 @@
+/// Threads, their messages, subagents and files.
+namespace capy
+
+@derive(Eq, Show, std.Json)
+pub struct Ask { key: str = "", kind: str = "", text: Option<str> = .None }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Totals { llm_credits: Amount, image_credits: Amount, vm_credits: Amount, total_credits: Amount }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CaptainRef { jam_id: str, name: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Thread {
+    id: str,
+    project_id: Option<str> = .None,
+    author_id: Option<str> = .None,
+    title: Option<str> = .None,
+    status: str,
+    archived: bool = false,
+    last_model_id: Option<str> = .None,
+    usage: Option<Totals> = .None,
+    created_at: str = "",
+    last_activity_at: Option<str> = .None,
+    needs_you: Option<bool> = .None,
+    ask: Option<Ask> = .None,
+    captain: Option<CaptainRef> = .None,
+    crew_count: Option<u64> = .None,
+    visibility: Option<str> = .None,
+}
+
+pub fn Thread.name(t: Thread) -> str { (t.title ?? "Untitled").clone() }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelChoice { model_id: str, @std.Json(omit_empty: true) reasoning_mode: Option<str> = .None }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewThread {
+    request_id: str,
+    message: str,
+    @std.Json(omit_empty: true) project_id: Option<str> = .None,
+    @std.Json(omit_empty: true) title: Option<str> = .None,
+    @std.Json(omit_empty: true) model: Option<ModelChoice> = .None,
+    @std.Json(omit_empty: true) machine_size: Option<str> = .None,
+    @std.Json(omit_empty: true) dock: Option<str> = .None,
+    @std.Json(omit_empty: true) author_id: Option<str> = .None,
+    @std.Json(omit_empty: true) visibility: Option<str> = .None,
+    @std.Json(omit_empty: true) pull_request_author: Option<str> = .None,
+    @std.Json(omit_empty: true) captain_id: Option<str> = .None,
+}
+
+pub fn list_threads(project: str, limit: u64, cursor: Option<str>) -> Page<Thread> needs { Api } fails { Error } {
+    let q = Query.new().with("projectId", project).with("limit", "$limit").maybe("cursor", cursor)
+    read<Page<Thread>>(get("/threads${q.text}")?)?
+}
+
+pub fn create_thread(t: NewThread) -> Thread needs { Api } fails { Error } {
+    read<Thread>(send("POST", "/threads", std.json.encode(t))?)?
+}
+
+pub fn get_thread(id: str) -> Thread needs { Api } fails { Error } { read<Thread>(get("/threads/${seg(id)}")?)? }
+
+@derive(std.Json)
+priv struct Title { title: Option<str> }
+
+pub fn rename_thread(id: str, title: str) -> Thread needs { Api } fails { Error } {
+    read<Thread>(send("PATCH", "/threads/${seg(id)}", std.json.encode(Title { title: .Some(title.clone()) }))?)?
+}
+
+/// The actions that take nothing but the thread and answer it back.
+@derive(Copy, Eq, Show)
+pub enum ThreadAction { Archive, Unarchive, TakeOver, Join, Subscribe, Unsubscribe, NewTitle }
+
+pub fn act_on_thread(id: str, action: ThreadAction) -> Thread needs { Api } fails { Error } {
+    let verb = match action {
+        .Archive => "archive",
+        .Unarchive => "unarchive",
+        .TakeOver => "takeover",
+        .Join => "join",
+        .Subscribe => "subscribe",
+        .Unsubscribe => "unsubscribe",
+        .NewTitle => "regenerate-title",
+    }
+    read<Thread>(send("POST", "/threads/${seg(id)}/$verb", "")?)?
+}
+
+pub fn leave_thread(id: str) needs { Api } fails { Error } { let _ = send("POST", "/threads/${seg(id)}/leave", "")? }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ProjectRef { project_id: str }
+
+/// Moves a thread into a project, or out of any with `.None`.
+pub fn move_thread(id: str, project: Option<str>) -> Thread needs { Api } fails { Error } {
+    let path = "/threads/${seg(id)}/project"
+    if project is .Some(p) { return read<Thread>(send("PUT", path, std.json.encode(ProjectRef { project_id: p.clone() }))?)? }
+    read<Thread>(send("DELETE", path, "")?)?
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct EventRef { event_id: str }
+
+pub fn mark_read(id: str, event: str) -> Thread needs { Api } fails { Error } {
+    read<Thread>(send("PUT", "/threads/${seg(id)}/read", std.json.encode(EventRef { event_id: event.clone() }))?)?
+}
+
+pub fn mark_unread(id: str) -> Thread needs { Api } fails { Error } {
+    read<Thread>(send("PUT", "/threads/${seg(id)}/unread", "")?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileInfo { file_id: str, name: str, media_type: str, size_bytes: f64 = 0.0 }
+
+@derive(Eq, Show, std.Json)
+pub struct Delivered { file: FileInfo, title: Option<str> = .None }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Message {
+    id: str,
+    source: str,
+    text: str = "",
+    author_name: Option<str> = .None,
+    client_key: Option<str> = .None,
+    call_id: Option<str> = .None,
+    attachments: Option<Vec<Delivered>> = .None,
+    created_at: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Transcript { items: Vec<Message>, cursor: Option<str> = .None, before_cursor: Option<str> = .None }
+
+pub fn messages_after(thread: str, after: Option<str>, limit: u64) -> Transcript needs { Api } fails { Error } {
+    let q = Query.new().maybe("after", after).with("limit", "$limit")
+    read<Transcript>(get("/threads/${seg(thread)}/messages${q.text}")?)?
+}
+
+/// Reads backwards from the end, or from `before`.
+pub fn messages_before(thread: str, before: str, limit: u64) -> Transcript needs { Api } fails { Error } {
+    let q = Query.new().with("before", before).with("limit", "$limit")
+    read<Transcript>(get("/threads/${seg(thread)}/messages${q.text}")?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileRef { file_id: str, name: str }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NewMessage {
+    text: str,
+    @std.Json(omit_empty: true) files: Vec<FileRef> = [],
+    @std.Json(omit_empty: true) model: Option<ModelChoice> = .None,
+    @std.Json(omit_empty: true) delivery: Option<str> = .None,
+    @std.Json(omit_empty: true) client_key: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Receipt { id: str, deduped: bool = false }
+
+pub fn send_message(thread: str, m: NewMessage) -> Receipt needs { Api } fails { Error } {
+    read<Receipt>(send("POST", "/threads/${seg(thread)}/message", std.json.encode(m))?)?
+}
+
+pub fn interrupt(thread: str) needs { Api } fails { Error } {
+    let _ = send("POST", "/threads/${seg(thread)}/interrupt", "")?
+}
+
+@derive(std.Json)
+priv struct Outcome { outcome: str }
+
+/// False when the agent had already picked the message up.
+pub fn cancel_message(thread: str, event: str) -> bool needs { Api } fails { Error } {
+    read<Outcome>(send("POST", "/threads/${seg(thread)}/messages/${seg(event)}/cancel", "")?)?.outcome == "cancelled"
+}
+
+/// Moves a queued message to the front, cutting into the current work.
+pub fn send_now(thread: str, event: str) -> bool needs { Api } fails { Error } {
+    read<Outcome>(send("POST", "/threads/${seg(thread)}/messages/${seg(event)}/send-now", "")?)?.outcome == "sent"
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Version { id: str, text: str, created_at: str, live: bool }
+
+@derive(std.Json)
+priv struct Versions { versions: Vec<Version> }
+
+pub fn message_versions(thread: str, event: str) -> Vec<Version> needs { Api } fails { Error } {
+    read<Versions>(get("/threads/${seg(thread)}/messages/${seg(event)}/versions")?)?.versions
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Subagent {
+    id: str,
+    thread_id: str = "",
+    subagent_path: str,
+    title: Option<str> = .None,
+    status: str,
+    usage: Option<Totals> = .None,
+}
+
+pub fn list_subagents(thread: str) -> Page<Subagent> needs { Api } fails { Error } {
+    read<Page<Subagent>>(get("/threads/${seg(thread)}/subagents?limit=100")?)?
+}
+
+pub fn get_subagent(id: str) -> Subagent needs { Api } fails { Error } { read<Subagent>(get("/subagents/${seg(id)}")?)? }
+
+pub fn subagent_messages(id: str, after: Option<str>) -> Page<Message> needs { Api } fails { Error } {
+    let q = Query.new().maybe("after", after).with("limit", "200")
+    read<Page<Message>>(get("/subagents/${seg(id)}/messages${q.text}")?)?
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ThreadFile { id: str, name: str, media_type: str, size_bytes: f64 = 0.0, source: str, created_at: str }
+
+pub fn thread_files(thread: str) -> Page<ThreadFile> needs { Api } fails { Error } {
+    read<Page<ThreadFile>>(get("/threads/${seg(thread)}/attachments?limit=200")?)?
+}
+
+@derive(std.Json)
+priv struct Download { url: str }
+
+/// A link that works for a few minutes without a key.
+pub fn file_url(thread: str, file: str) -> str needs { Api } fails { Error } {
+    read<Download>(get("/threads/${seg(thread)}/attachments/${seg(file)}/download")?)?.url
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Upload { name: str, media_type: str, size_bytes: u64 }
+
+@derive(std.Json)
+priv struct Uploads { files: Vec<Upload> }
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UploadTarget { file_id: str, url: str }
+
+@derive(std.Json)
+priv struct UploadTargets { targets: Vec<UploadTarget> }
+
+/// Where to `PUT` the bytes of each file, in the same order.
+pub fn declare_uploads(files: [Upload]) -> Vec<UploadTarget> needs { Api } fails { Error } {
+    read<UploadTargets>(send("POST", "/files", std.json.encode(Uploads { files: files.to_vec() }))?)?.targets
+}

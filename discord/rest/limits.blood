@@ -1,0 +1,62 @@
+/// Discord's rate limits as bookkeeping: which routes are full and until when. Times are
+/// milliseconds on the caller's clock.
+namespace discord
+
+@derive(Copy)
+priv struct Limit { left: u64, resets_ms: u64 }
+
+pub struct Limits {
+    priv routes: Map<str, Limit> = Map.new(),
+    priv all_until_ms: u64 = 0,
+}
+
+pub fn Limits.new() -> Limits { Limits {} }
+
+priv fn is_id(segment: str) -> bool {
+    if segment.len() < 15 { return false }
+    for i in 0..segment.len() { if !std.text.is_ascii_digit(segment.byte(i)) { return false } }
+    true
+}
+
+/// The name a limit is kept under. Discord counts per method and route, separately for each
+/// channel, server and webhook, and those come second in the path.
+pub fn route_key(method: str, path: str) -> str {
+    let clean = path.split("?")[0].clone()
+    let out = method.clone()
+    let at: u64 = 0
+    for segment in clean.trim_matches("/").split("/") {
+        out.push(if at > 1 && is_id(segment) { "/:id" } else { "/$segment" })
+        at += 1
+    }
+    out
+}
+
+/// Takes a place in the queue for `key`: zero to go now, otherwise how long to wait before asking
+/// again.
+pub fn Limits.take(mut l: Limits, key: str, now_ms: u64) -> u64 {
+    if now_ms < l.all_until_ms { return l.all_until_ms - now_ms }
+    let .Some(limit) = l.routes.lookup(key) else { return 0 }
+    if now_ms >= limit.resets_ms {
+        let _ = l.routes.remove(key)
+        return 0
+    }
+    if limit.left == 0 { return limit.resets_ms - now_ms }
+    l.routes.insert(key.clone(), Limit { left: limit.left - 1, resets_ms: limit.resets_ms })
+    0
+}
+
+/// Records what the reply headers said.
+pub fn Limits.note(mut l: Limits, key: str, left: u64, reset_after_ms: u64, now_ms: u64) {
+    if l.routes.len() > 5000 { l.routes = Map.new() }
+    l.routes.insert(key.clone(), Limit { left, resets_ms: now_ms + reset_after_ms })
+}
+
+/// Records a 429 that covers every route.
+pub fn Limits.stop_all(mut l: Limits, for_ms: u64, now_ms: u64) { l.all_until_ms = now_ms + for_ms }
+
+/// "1.337" seconds as milliseconds, rounded up.
+pub fn seconds_to_ms(text: str) -> u64 {
+    let seconds = std.num.parse_f64(text.trim()) ?? 1.0
+    if seconds <= 0.0 { return 0 }
+    (seconds * 1000.0).to_u64() + 1
+}

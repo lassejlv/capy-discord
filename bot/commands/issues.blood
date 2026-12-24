@@ -1,0 +1,228 @@
+/// `/issue` and `/board`.
+namespace bot
+
+pub const PRIORITIES: [str; 4] = ["urgent", "high", "normal", "low"]
+
+priv fn facts_of(i: capy.Issue) -> str {
+    let due = if i.due_at is .Some(d) { ", due ${day(d)}" } else { "" }
+    let blocked = if i.open_blocker_count > 0 { ", blocked" } else { "" }
+    "${i.state.name}, ${i.priority}$due$blocked"
+}
+
+priv fn issue_line(i: capy.Issue) -> str { "${i.code} ${plain(i.title)} (${facts_of(i)})" }
+
+priv fn actor_name(a: capy.Actor) -> str needs { Catalog } {
+    if a.kind == "user" { plain(name_of(.People, a.id)) } else { (a.code ?? "a thread").clone() }
+}
+
+/// A menu over a list, with the present value picked.
+priv fn set_menu(verb: str, code: str, about: str, kind: Kind, now: str) -> discord.Component needs { Catalog } {
+    let choices = Catalog.list(kind) ?? []
+    discord.select("$verb:$code", about, [discord.SelectOption { label: c.name.clone(), value: c.value.clone(), default: c.value == now } for c in choices])
+}
+
+/// An issue, with menus to change it in place.
+pub fn issue_card(i: capy.IssueDetail) -> Answer needs { Catalog } {
+    let out = "### ${i.code} ${plain(i.title)}\n-# ${plain(name_of(.Projects, i.project_id))}"
+    if i.due_at is .Some(d) { out.push(", due ${day(d)}") }
+    if !i.labels.is_empty() { out.push(", ${std.text.join([plain(l.name) for l in i.labels], ", ")}") }
+    out.push("\n")
+    if i.parent is .Some(p) { out.push("Part of ${issue_line(p)}\n") }
+    if !i.description.is_empty() { out.push("${to_discord(discord.clip(i.description, 2500))}\n") }
+    if !i.sub_issues.is_empty() { out.push("**Parts**\n${std.text.join([issue_line(s) for s in i.sub_issues], "\n")}\n") }
+    for p in i.pull_requests { out.push("[${p.repo_full_name}#${p.number}](https://github.com/${p.repo_full_name}/pull/${p.number}) (${p.state})\n") }
+    let threads = [t.id.clone() for t in i.threads]
+    let person = if i.assignees.is_empty() { "" } else { i.assignees[0].id.clone() }
+    let priorities = [discord.SelectOption { label: "${std.text.upper(p[..1])}${p[1..]} priority", value: p.clone(), default: p == i.priority } for p in PRIORITIES]
+    let main: Vec<discord.Component> = [discord.button(.Primary, "Start a thread on it", "work:${i.code}"), go("Comment", "note:${i.code}"), go("Comments", "notes:${i.code}")]
+    if threads.len() > 0 { main.push(go("Its thread", "show:${threads[0]}")) }
+    say(out)
+        .with_buttons([set_menu("set-state", i.code, "State", .States, i.state.id)])
+        .with_buttons([discord.select("set-priority:${i.code}", "Priority", move priorities)])
+        .with_buttons([set_menu("set-person", i.code, "Give it to someone", .People, person)])
+        .with_buttons(move main)
+        .with_buttons([go("All issues", "issues::"), go("Refresh", "issue:${i.code}")])
+}
+
+/// Changes one field of an issue from a menu.
+pub fn set_field(code: str, field: str, value: str) -> Answer needs { capy.Api, Catalog } fails { capy.Error } {
+    let change = match field {
+        "set-state" => capy.IssueFields { state_id: .Some(value.clone()) },
+        "set-priority" => capy.IssueFields { priority: .Some(value.clone()) },
+        _ => capy.IssueFields { assignees: .Some([capy.Assignee { kind: "user", id: value.clone() }]) },
+    }
+    issue_card(capy.update_issue(code, change)?)
+}
+
+/// A page of issues. `kept` names the filters it was asked for with, so that paging keeps them.
+pub fn issues_page(c: Ctx, kept: str, cursor: str) -> Answer needs { capy.Api, Catalog } fails { capy.Error, Refusal } {
+    let page = capy.list_issues(capy.IssueFilter {
+        search: c.get("search"),
+        project: c.pick("project", .Projects)?,
+        status: c.get("status") ?? "open",
+        priority: c.get("priority"),
+        assignee: c.pick("person", .People)?,
+        label: c.pick("label", .Labels)?,
+        limit: PAGE,
+        cursor: if cursor.is_empty() { .None } else { .Some(cursor.clone()) },
+    })?
+    let items = [item("**${i.code}** ${plain(i.title)}\n-# ${facts_of(i)}", "Open", "issue:${i.code}") for i in page.items]
+    let steps: Vec<discord.Component> = [discord.button(.Primary, "New issue", "new-issue")]
+    if !cursor.is_empty() { steps.push(go("First page", "issues:$kept:")) }
+    if page.cursor is .Some(next) { steps.push(go("Next", "issues:$kept:$next")) }
+    steps.push(go("Home", "home"))
+    say(if page.items.is_empty() { "### Issues\nNo issues match." } else { "### Issues" }).with_items(move items).with_buttons(move steps)
+}
+
+pub fn comments_answer(code: str) -> Answer needs { capy.Api, Catalog } fails { capy.Error } {
+    let all = capy.list_comments(code)?
+    let lines = [("**${actor_name(m.author)}** ${ago(m.created_at)}\n${to_discord(m.body)}") for m in all]
+    say("### Comments on $code\n${if all.is_empty() { "None yet." } else { std.text.join(lines, "\n\n") }}")
+        .with_buttons([go("Comment", "note:$code"), go("Back", "issue:$code")])
+}
+
+/// A date alone means the start of that day in UTC.
+priv fn read_date(text: str) -> str fails { Refusal } {
+    if text.contains("T") { return text.clone() }
+    let _ = std.time.parse_date(text) catch { std.Malformed { .. } => fail refuse("Write dates as 2027-01-31.") }
+    "${text}T00:00:00.000Z"
+}
+
+priv fn fields_of(c: Ctx) -> capy.IssueFields needs { Catalog } fails { capy.Error, Refusal } {
+    let due: Option<str> = if c.get("due") is .Some(d) { .Some(read_date(d)?) } else { .None }
+    let who: Option<Vec<capy.Assignee>> = if c.pick("person", .People)? is .Some(id) { .Some([capy.Assignee { kind: "user", id: id.clone() }]) } else { .None }
+    let labels: Option<Vec<str>> = if c.pick("label", .Labels)? is .Some(id) { .Some([id.clone()]) } else { .None }
+    capy.IssueFields {
+        title: c.get("title"),
+        description: c.get("description"),
+        state_id: c.pick("state", .States)?,
+        priority: c.get("priority"),
+        due_at: due,
+        assignees: who,
+        parent: c.get("parent"),
+        label_ids: labels,
+    }
+}
+
+/// The pull request or thread an issue is linked to.
+priv fn link_target(c: Ctx) -> str needs { Catalog, Store } fails { capy.Error, Refusal } {
+    if c.get("pull") is .Some(text) {
+        let p = read_pull(text)?
+        return "${p.repo}#${p.number}"
+    }
+    c.thread()?
+}
+
+pub fn issue_commands(c: Ctx, name: str) -> Answer
+    needs { capy.Api, Store, Catalog, DefaultProject, Drafts }
+    fails { capy.Error, Refusal }
+{
+    if name == "list" {
+        Drafts.keep(c.id, c.call)
+        return issues_page(c, c.id, "")?
+    }
+    if name == "create" {
+        let fields = fields_of(c)?
+        fields.project_id = .Some(c.project()?)
+        return issue_card(capy.create_issue(fields)?).noting("Filed.")
+    }
+    let code = std.text.upper(c.need("issue")?)
+    match name {
+        "show" => issue_card(capy.get_issue(code)?),
+        "edit" => issue_card(capy.update_issue(code, fields_of(c)?)?),
+        "comment" => {
+            let _ = capy.comment_on_issue(code, c.need("text")?)?
+            comments_answer(code)?
+        }
+        "comments" => comments_answer(code)?,
+        "relations" => {
+            let all = capy.issue_relations(code)?
+            let lines = [("${r.relation.replace("_", " ")} ${issue_line(r.issue)}") for r in all]
+            say("### Relations of $code\n${if all.is_empty() { "None." } else { std.text.join(lines, "\n") }}").with_buttons([go("Back", "issue:$code")])
+        }
+        "history" => say("### History of $code\n${std.text.join([history_line(e) for e in capy.issue_timeline(code)?], "\n")}").with_buttons([go("Back", "issue:$code")]),
+        "files" => {
+            let i = capy.get_issue(code)?
+            if i.files.is_empty() { return say("No files on $code.") }
+            say(std.text.join([("[${plain(f.name)}](${capy.issue_file_url(code, f.id)?})") for f in i.files], "\n"))
+        }
+        "relate" => {
+            let relation = c.need("relation")?
+            let other = std.text.upper(c.need("other")?)
+            let _ = capy.relate_issues(code, relation, other)?
+            say("$code: ${relation.replace("_", " ")} $other.")
+        }
+        "unrelate" => {
+            let other = std.text.upper(c.need("other")?)
+            let _ = capy.unrelate_issues(code, other)?
+            say("$code and $other are no longer related.")
+        }
+        "link" => {
+            let target = link_target(c)?
+            let _ = capy.link_issue(code, target, true)?
+            say("Linked $target to $code.")
+        }
+        "unlink" => {
+            let target = link_target(c)?
+            let _ = capy.link_issue(code, target, false)?
+            say("$target is no longer linked to $code.")
+        }
+        _ => fail refuse("I don't know that command."),
+    }
+}
+
+priv fn history_line(e: capy.TimelineEvent) -> str needs { Catalog } {
+    let who = if e.actor is .Some(a) { actor_name(a) } else { "Capy" }
+    let about = e.pull_request ?? (e.issue ?? "")
+    let change = if e.from is .Some(from) && e.to is .Some(to) { ": ${plain(from)} to ${plain(to)}" } else if e.to is .Some(to) { ": ${plain(to)}" } else { "" }
+    let subject = if about.is_empty() { "" } else { " $about" }
+    "${ago(e.created_at)} $who, ${e.kind.replace("_", " ")}$subject$change"
+}
+
+priv fn board_answer() -> Answer needs { capy.Api } fails { capy.Error } {
+    let out = "### Board\n**States**\n"
+    for s in capy.list_states()? { out.push("${plain(s.name)} (${s.kind}${if !s.is_default { "" } else if s.kind == "closed" { ", closed issues land here" } else { ", new issues start here" }})\n") }
+    out.push("\n**Labels**\n")
+    let labels = capy.list_labels()?
+    out.push(if labels.is_empty() { "None yet" } else { std.text.join([("${plain(l.name)} (${l.color})") for l in labels], "\n") })
+    out.push("\n\n${muted("Issue codes start with ${capy.get_prefix()?.effective ?? "the project's letters"}")}")
+    say(out)
+}
+
+/// Asks before something that cannot be undone. `id` is read in `buttons.blood`.
+pub fn confirm(what: str, id: str) -> Answer fails { Refusal } {
+    if id.len() > 100 { fail refuse("That name is too long for a Discord button. Delete it in Capy instead.") }
+    say("Delete $what? This can't be undone.").with_buttons([discord.button(.Danger, "Delete", id), go("Keep it", "keep")])
+}
+
+pub fn board_commands(c: Ctx, name: str) -> Answer needs { capy.Api, Catalog } fails { capy.Error, Refusal } {
+    match name {
+        "show" => (),
+        "state-add" => { let _ = capy.create_state(state_fields(c))? }
+        "state-edit" => { let _ = capy.update_state(c.must_pick("state", .States)?, state_fields(c))? }
+        "state-order" => {
+            let ids = [resolve(.States, part)? for part in read_list(c.need("order")?)]
+            let _ = capy.order_states(ids)?
+        }
+        "state-default" => { let _ = capy.set_default_state(c.must_pick("state", .States)?)? }
+        "state-delete" => {
+            let id = c.must_pick("state", .States)?
+            let to = c.pick("move-to", .States)? ?? ""
+            return confirm("the state ${plain(name_of(.States, id))}", "del-state:$id:$to")?
+        }
+        "label-add" => { let _ = capy.create_label(capy.LabelFields { name: c.get("name"), color: c.get("color") })? }
+        "label-edit" => capy.update_label(c.must_pick("label", .Labels)?, capy.LabelFields { name: c.get("name"), color: c.get("color") })?,
+        "label-delete" => {
+            let id = c.must_pick("label", .Labels)?
+            return confirm("the label ${plain(name_of(.Labels, id))}", "del-label:$id")?
+        }
+        "prefix" => { let _ = capy.set_prefix(c.get("letters"))? }
+        _ => fail refuse("I don't know that command."),
+    }
+    Catalog.refresh()
+    board_answer()?
+}
+
+priv fn state_fields(c: Ctx) -> capy.StateFields {
+    capy.StateFields { name: c.get("name"), kind: c.get("type"), icon: c.get("icon"), color: c.get("color") }
+}

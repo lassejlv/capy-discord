@@ -1,0 +1,161 @@
+/// Discord's HTTP API: one service that sends, waits out rate limits and reads errors. The files
+/// beside this one name the calls.
+namespace discord
+
+pub const API: str = "https://discord.com/api/v10"
+/// Uploads above this are refused in servers without boosts.
+pub const MAX_UPLOAD: u64 = 10 * 1024 * 1024
+
+@derive(Eq, Show)
+pub enum RestError {
+    /// Discord answered and said no. `code` is Discord's own, such as 10003 for an unknown channel.
+    Refused { status: u64, code: u64, message: str },
+    Network(str),
+    BadReply(str),
+}
+
+pub fn RestError.describe(e: RestError) -> str {
+    match e {
+        .Refused { status, code, message } => "Discord answered $status ($code): $message",
+        .Network(why) => "Discord could not be reached: $why",
+        .BadReply(why) => "Discord's answer could not be read: $why",
+    }
+}
+
+@derive(Eq, Show)
+pub struct File { name: str, content_type: str, data: Vec<u8> }
+
+@derive(Eq, Show)
+pub enum Body { Empty, Json(str), Upload { json: str, files: Vec<File> } }
+
+@derive(Eq, Show)
+pub struct Request { method: str, path: str, body: Body = .Empty }
+
+pub shareable service Rest {
+    /// The body of a successful reply, empty for 204.
+    fn send(req: Request) -> str fails { RestError }
+}
+
+@derive(std.Json)
+priv struct Problem { message: str = "", code: u64 = 0 }
+
+@derive(Copy, std.Json)
+priv struct TooMany { retry_after: f64 = 1.0, global: bool = false }
+
+priv const BOUNDARY: str = "----blood-discord-7f3a9c51e2"
+priv const TRIES: u64 = 5
+
+priv fn quoted_name(name: str) -> str {
+    name.replace("\"", "'").replace("\r", " ").replace("\n", " ")
+}
+
+/// The body of a multipart upload: the JSON first, then each file.
+pub fn multipart(json: str, files: [File]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n$json\r\n")
+    for i in 0..files.len {
+        out.push_str("--$BOUNDARY\r\nContent-Disposition: form-data; name=\"files[$i]\"; filename=\"${quoted_name(files[i].name)}\"\r\n")
+        out.push_str("Content-Type: ${files[i].content_type}\r\n\r\n")
+        out.push_bytes(files[i].data)
+        out.push_str("\r\n")
+    }
+    out.push_str("--$BOUNDARY--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn method_of(name: str) -> http.Method {
+    match name {
+        "POST" => .Post,
+        "PUT" => .Put,
+        "PATCH" => .Patch,
+        "DELETE" => .Delete,
+        _ => .Get,
+    }
+}
+
+priv fn build(base: str, token: str, req: Request) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.new(method_of(req.method), "$base${req.path}")
+        .with_header("Authorization", "Bot $token")?
+        .with_header("User-Agent", "DiscordBot (https://github.com/lassejlv/capy-discord, 0.1.0)")?
+    match req.body {
+        .Empty => r,
+        .Json(json) => r.with_json_body(json),
+        .Upload { json, files } => {
+            let typed = r.with_bytes_body(multipart(json, files))
+            typed.with_header("Content-Type", "multipart/form-data; boundary=$BOUNDARY")?
+        }
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn wait_turn(limits: std.sync.Mutex<Limits>, key: str) needs { std.sys.Clock } {
+    loop {
+        let now = now_ms()
+        let wait = limits.with { mut l => l.take(key, now) }
+        if wait == 0 { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(wait, 60_000).to_i64()))
+        continue
+    }
+}
+
+priv fn learn(limits: std.sync.Mutex<Limits>, key: str, reply: http.ClientResponse) needs { std.sys.Clock } {
+    let .Some(left) = reply.header("x-ratelimit-remaining") else { return }
+    let after = seconds_to_ms(reply.header("x-ratelimit-reset-after") ?? "1")
+    let n = std.num.parse_u64(left) ?? 0
+    let now = now_ms()
+    limits.with { mut l => l.note(key, n, after, now) }
+}
+
+priv fn hold(limits: std.sync.Mutex<Limits>, key: str, everything: bool, ms: u64) needs { std.sys.Clock } {
+    let now = now_ms()
+    limits.with { mut l => if everything { l.stop_all(ms, now) } else { l.note(key, 0, ms, now) } }
+}
+
+priv fn drop_limits(move limits: std.sync.Mutex<Limits>) { let _ = std.sync.Mutex.into_inner(move limits) }
+
+pub layer Rest.Live(move base: str, move token: str): Rest needs { http.Client, std.sys.Clock } {
+    let limits: std.sync.Mutex<Limits> = std.sync.Mutex.new(Limits.new())
+    defer drop_limits(move limits)
+
+    fn send(req: Request) -> str fails { RestError } {
+        let key = route_key(req.method, req.path)
+        for attempt in 0..TRIES {
+            wait_turn(limits, key)
+            let wire = build(base, token, req) catch { _ => fail .BadReply("the bot token holds characters no header may carry") }
+            let reply = http.Client.execute(wire) catch {
+                e => {
+                    if req.method == "POST" || attempt > 0 { fail .Network(e.describe()) }
+                    continue
+                }
+            }
+            let text = std.text.from_utf8_lossy(reply.body)
+            learn(limits, key, reply)
+            if reply.status == 429 {
+                let limit = std.json.decode<TooMany>(text) catch { std.json.Bad { .. } => TooMany {} }
+                hold(limits, key, limit.global, (limit.retry_after * 1000.0).to_u64() + 50)
+                continue
+            }
+            if reply.status >= 500 && attempt + 1 < TRIES && req.method != "POST" {
+                std.sys.Clock.sleep(std.time.millis(500 << attempt.to_i64()))
+                continue
+            }
+            if reply.status >= 400 {
+                let p = std.json.decode<Problem>(text) catch { std.json.Bad { .. } => Problem {} }
+                fail .Refused { status: reply.status.to_u64(), code: p.code, message: p.message }
+            }
+            return text
+        }
+        fail .Refused { status: 429, code: 0, message: "still rate limited after $TRIES tries" }
+    }
+}
+
+priv fn read<T: std.Json>(text: str) -> T fails { RestError } {
+    std.json.decode<T>(text) catch { bad => fail .BadReply(bad.format()) }
+}
+
+priv fn json_body<T: std.Json>(value: T) -> Body { .Json(std.json.encode(value)) }
+
+priv fn call(method: str, path: str, move body: Body) -> str needs { Rest } fails { RestError } {
+    Rest.send(Request { method: method.clone(), path: path.clone(), body })?
+}

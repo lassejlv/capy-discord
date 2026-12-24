@@ -1,0 +1,127 @@
+/// Messages, reactions, threads and DMs.
+namespace discord
+
+/// Hides link previews.
+pub const NO_EMBEDS: u64 = 1 << 2
+/// Only the person who asked sees it.
+pub const EPHEMERAL: u64 = 1 << 6
+/// Laid out by its components alone. Such a message has no content of its own.
+pub const LAYOUT: u64 = 1 << 15
+/// Arrives without a notification.
+pub const SILENT: u64 = 1 << 12
+
+/// The longest message Discord takes, in characters.
+pub const MAX_CONTENT: u64 = 2000
+
+/// Who a message may notify. Everything is off unless it is named here, so text from an agent can
+/// never ping a server.
+@derive(Eq, Show, std.Json)
+pub struct AllowedMentions { parse: Vec<str> = [], users: Vec<str> = [], replied_user: bool = false }
+
+@derive(Eq, Show, std.Json)
+pub struct ReplyTo { message_id: str, fail_if_not_exists: bool = false }
+
+@derive(Eq, Show, std.Json)
+pub struct NewMessage {
+    @std.Json(omit_empty: true) content: Option<str> = .None,
+    components: Vec<Component> = [],
+    flags: u64 = NO_EMBEDS,
+    allowed_mentions: AllowedMentions = AllowedMentions {},
+    @std.Json(omit_empty: true) message_reference: Option<ReplyTo> = .None,
+}
+
+pub fn text_message(content: str) -> NewMessage { NewMessage { content: .Some(content.clone()) } }
+
+/// A message made of layout components.
+pub fn layout_message(move components: Vec<Component>) -> NewMessage {
+    NewMessage { components, flags: LAYOUT }
+}
+
+pub fn create_message(channel: str, m: NewMessage) -> Message needs { Rest } fails { RestError } {
+    read<Message>(call("POST", "/channels/$channel/messages", json_body(m))?)?
+}
+
+pub fn create_message_with_files(channel: str, m: NewMessage, move files: Vec<File>) -> Message
+    needs { Rest } fails { RestError }
+{
+    read<Message>(call("POST", "/channels/$channel/messages", .Upload { json: std.json.encode(m), files })?)?
+}
+
+pub fn edit_message(channel: str, id: str, m: NewMessage) needs { Rest } fails { RestError } {
+    let _ = call("PATCH", "/channels/$channel/messages/$id", json_body(m))?
+}
+
+pub fn delete_message(channel: str, id: str) needs { Rest } fails { RestError } {
+    let _ = call("DELETE", "/channels/$channel/messages/$id", .Empty)?
+}
+
+pub fn get_message(channel: str, id: str) -> Message needs { Rest } fails { RestError } {
+    read<Message>(call("GET", "/channels/$channel/messages/$id", .Empty)?)?
+}
+
+/// The newest messages before `before`, newest first.
+pub fn messages_before(channel: str, before: str, limit: u64) -> Vec<Message> needs { Rest } fails { RestError } {
+    read<Vec<Message>>(call("GET", "/channels/$channel/messages?before=$before&limit=$limit", .Empty)?)?
+}
+
+pub fn react(channel: str, message: str, emoji: str) needs { Rest } fails { RestError } {
+    let encoded = ""
+    std.url.encode_component(mut encoded, emoji)
+    let _ = call("PUT", "/channels/$channel/messages/$message/reactions/$encoded/@me", .Empty)?
+}
+
+/// Shows "is typing" for ten seconds or until the next message.
+pub fn show_typing(channel: str) needs { Rest } fails { RestError } {
+    let _ = call("POST", "/channels/$channel/typing", .Empty)?
+}
+
+@derive(std.Json)
+priv struct NewThread {
+    name: str,
+    auto_archive_duration: u64 = 10080,
+    @std.Json(omit_empty: true, rename: "type") kind: Option<u64> = .None,
+}
+
+/// A thread's name: one line of at most 100 characters.
+pub fn thread_name(text: str) -> str {
+    let line = std.text.join(std.text.split_whitespace(text), " ")
+    if line.is_empty() { "Capy" } else { clip(line, 100) }
+}
+
+pub fn start_thread(channel: str, message: str, name: str) -> Channel needs { Rest } fails { RestError } {
+    let body = json_body(NewThread { name: thread_name(name) })
+    read<Channel>(call("POST", "/channels/$channel/messages/$message/threads", body)?)?
+}
+
+/// A thread with no message of its own. Private ones are seen by those added or mentioned in them.
+pub fn start_empty_thread(channel: str, name: str, hidden: bool) -> Channel needs { Rest } fails { RestError } {
+    let kind = if hidden { PRIVATE_THREAD } else { PUBLIC_THREAD }
+    let body = json_body(NewThread { name: thread_name(name), kind: .Some(kind) })
+    read<Channel>(call("POST", "/channels/$channel/threads", body)?)?
+}
+
+pub fn get_channel(id: str) -> Channel needs { Rest } fails { RestError } {
+    read<Channel>(call("GET", "/channels/$id", .Empty)?)?
+}
+
+@derive(std.Json)
+priv struct ChannelName { name: str }
+
+@derive(Copy, std.Json)
+priv struct ChannelArchived { archived: bool }
+
+/// Discord allows two renames of a channel in ten minutes; the third waits.
+pub fn rename_channel(id: str, name: str) needs { Rest } fails { RestError } {
+    let _ = call("PATCH", "/channels/$id", json_body(ChannelName { name: thread_name(name) }))?
+}
+
+pub fn archive_thread(id: str, archived: bool) needs { Rest } fails { RestError } {
+    let _ = call("PATCH", "/channels/$id", json_body(ChannelArchived { archived }))?
+}
+
+@derive(std.Json)
+priv struct Recipient { recipient_id: str }
+
+pub fn open_dm(user: str) -> Channel needs { Rest } fails { RestError } {
+    read<Channel>(call("POST", "/users/@me/channels", json_body(Recipient { recipient_id: user.clone() }))?)?
+}

@@ -1,0 +1,125 @@
+/// The lists people pick from: projects, threads, models and so on. Discord asks for suggestions on
+/// every keystroke, so each list is kept for a short while.
+namespace bot
+
+@derive(Eq, Show)
+pub enum Kind {
+    Projects,
+    /// Every project's when `project` is empty.
+    Threads { project: str },
+    Captains,
+    Automations,
+    Models,
+    People,
+    States,
+    Labels,
+    Folders,
+    Rules,
+    Filters,
+    IgnoredPaths,
+    Docks,
+}
+
+pub shareable service Catalog {
+    /// What there is, as names to show and ids to use.
+    fn list(kind: Kind) -> Vec<discord.Choice> fails { capy.Error }
+    /// Drops everything kept, after a change.
+    fn refresh()
+}
+
+priv fn choice(name: str, value: str) -> discord.Choice {
+    discord.Choice { name: discord.clip(name, 100), value: value.clone() }
+}
+
+priv fn repo_name(repo: Option<str>) -> str { (repo ?? "every repository").clone() }
+
+priv fn fetch(kind: Kind) -> Vec<discord.Choice> needs { capy.Api } fails { capy.Error } {
+    match kind {
+        .Projects => [choice(p.name, p.id) for p in capy.list_projects()?],
+        .Threads { project } => [choice(t.name(), t.id) for t in capy.list_threads(project, 100, .None)?.items],
+        .Captains => [choice(c.name, c.id) for c in capy.list_captains()?.items],
+        .Automations => [choice(a.name, a.id) for a in capy.list_automations(.None, .None)?.items],
+        .Models => [choice(m.name, m.id) for m in capy.list_models()?.items],
+        .People => [choice(u.name(), u.id) for u in capy.list_users()?],
+        .States => [choice(s.name, s.id) for s in capy.list_states()?],
+        .Labels => [choice(l.name, l.id) for l in capy.list_labels()?],
+        .Folders => [choice(f.title(), f.id) for f in capy.list_folders()?],
+        .Rules => [choice(r.body, r.id) for r in capy.list_rules(.None)?],
+        .Filters => [choice("${describe_filter(f)} in ${repo_name(f.repo)}", f.id) for f in capy.list_filters()?],
+        .IgnoredPaths => [choice("${std.text.join(p.patterns, ", ")} in ${repo_name(p.repo)}", p.id) for p in capy.list_ignored_paths()?],
+        .Docks => [choice(d.name, d.id) for d in capy.list_docks()?],
+    }
+}
+
+pub fn describe_filter(f: capy.Filter) -> str {
+    let parts: Vec<str> = []
+    for c in f.conditions {
+        let verb = if c.negated { "is not" } else { "is" }
+        parts.push("${c.field.replace("_", " ")} $verb ${std.text.join(c.values, " or ")}")
+    }
+    if parts.is_empty() { "everything" } else { std.text.join(parts, " and ") }
+}
+
+priv struct Kept { at_ms: u64, choices: Vec<discord.Choice> }
+
+priv const KEEP_MS: u64 = 30_000
+
+priv fn recall(kept: std.sync.Mutex<Map<str, Kept>>, key: str, now: u64) -> Option<Vec<discord.Choice>> {
+    kept.with { mut k =>
+        if k.lookup(key) is .Some(v) && now < v.at_ms + KEEP_MS { .Some(v.choices.clone()) } else { .None }
+    }
+}
+
+priv fn keep(kept: std.sync.Mutex<Map<str, Kept>>, key: str, now: u64, choices: [discord.Choice]) {
+    let v = choices.to_vec()
+    kept.with { mut k => k.insert(key.clone(), Kept { at_ms: now, choices: v.clone() }) }
+}
+
+priv fn drop_kept(move kept: std.sync.Mutex<Map<str, Kept>>) { let _ = std.sync.Mutex.into_inner(move kept) }
+
+pub layer Catalog.Kept: Catalog needs { capy.Api, std.sys.Clock } {
+    let kept: std.sync.Mutex<Map<str, Kept>> = std.sync.Mutex.new(Map.new())
+    defer drop_kept(move kept)
+
+    fn list(kind: Kind) -> Vec<discord.Choice> fails { capy.Error } {
+        let key = std.text.show(kind)
+        let now = std.sys.Clock.now() / 1_000_000
+        if recall(kept, key, now) is .Some(found) { return found.clone() }
+        let fresh = fetch(kind)?
+        keep(kept, key, now, fresh)
+        fresh
+    }
+    fn refresh() { kept.with { mut k => k.clear() } }
+}
+
+/// The choices that contain what was typed, names that start with it first.
+pub fn matching(choices: [discord.Choice], typed: str) -> Vec<discord.Choice> {
+    let want = std.text.lower(typed.trim())
+    let first: Vec<discord.Choice> = []
+    let rest: Vec<discord.Choice> = []
+    for c in choices {
+        let name = std.text.lower(c.name)
+        if name.starts_with(want) { first.push(c.clone()) } else if name.contains(want) || c.value == typed { rest.push(c.clone()) }
+    }
+    first.append_move(move rest)
+    first
+}
+
+/// Turns what was typed into an id: a suggestion that was picked, an exact name, or the only match.
+pub fn resolve(kind: Kind, typed: str) -> str needs { Catalog } fails { capy.Error, Refusal } {
+    let choices = Catalog.list(kind)?
+    for c in choices { if c.value == typed { return typed.clone() } }
+    for c in choices { if std.text.eq_ignore_ascii_case(c.name, typed) { return c.value.clone() } }
+    let near = matching(choices, typed)
+    if near.len() == 1 { return near[0].value.clone() }
+    // Threads and captains reach further back than the list does.
+    if typed.starts_with("jam_") { return typed.clone() }
+    if near.is_empty() { fail refuse("I can't find \"${plain(typed)}\". Pick one of the suggestions.") }
+    fail refuse("\"${plain(typed)}\" could be ${plain(near[0].name)} or ${plain(near[1].name)}. Pick one of the suggestions.")
+}
+
+pub fn name_of(kind: Kind, id: str) -> str needs { Catalog } {
+    let choices = Catalog.list(kind) ?? []
+    for c in choices { if c.value == id { return c.name.clone() } }
+    id.clone()
+}

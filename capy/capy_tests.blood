@@ -1,0 +1,56 @@
+namespace capy
+
+test "errors are told apart by tag" {
+    assert read_error(404, "{\"_tag\":\"capy/ReviewRoundNotFound\",\"requestId\":\"x\"}") == .NotFound { what: "review round" }
+    assert read_error(403, "{\"_tag\":\"capy/Forbidden\",\"required\":\"repo_write\"}").describe() == "That needs write access to the repository."
+    assert read_error(429, "{\"_tag\":\"capy/RateLimited\",\"retryAfterSeconds\":5}") == .RateLimited { seconds: 5 }
+    assert read_error(409, "{\"_tag\":\"capy/CrewRefused\",\"reason\":\"widening\",\"message\":\"More people will see it.\",\"confirmable\":true}")
+        == .Refused { tag: "capy/CrewRefused", why: "More people will see it.", confirmable: true }
+    assert read_error(502, "<html>") is .BadReply(_)
+}
+
+test "query strings leave out what is not set" {
+    assert Query.new().with("a", "x y&z").maybe("b", .None).with("c", "").with("d", "1").text == "?a=x%20y%26z&d=1"
+}
+
+test "money may be missing or endless" {
+    assert Amount.of("6.32").value() == .Some(6.32)
+    assert Amount.of("null").value() is .None && Amount.of("\"Infinity\"").value() is .None
+}
+
+test "a new thread sends only what was chosen" {
+    let t = NewThread { request_id: "r", message: "go", model: .Some(ModelChoice { model_id: "m" }) }
+    assert std.json.encode(t) == "{\"requestId\":\"r\",\"message\":\"go\",\"model\":{\"modelId\":\"m\"}}"
+}
+
+priv fn frame(event: str, data: str) -> Frame fails { std.json.Bad } {
+    read_frame(http.SseEvent { event: event.clone(), data: data.clone(), id: "E1" })?
+}
+
+test "stream frames" {
+    assert frame("status", "{\"threadId\":\"t\",\"status\":\"working\"}")? == .Status("working")
+    assert frame("run", "{\"phase\":\"end\"}")? == .RunEnded
+    assert frame("assistant", "{\"callId\":\"c\",\"text\":\"Hi\"}")? == .Writing { call: "c", text: "Hi" }
+    assert frame("tool_call", "{\"callId\":\"c\",\"name\":\"bash\",\"text\":\"Running tests\"}")? == .Using { call: "c", text: "Running tests" }
+    assert frame("something_new", "{}")? == .Unknown("something_new")
+    let entry = frame("transcript", "{\"id\":\"m\",\"source\":\"assistant\",\"text\":\"Done\",\"attachments\":null,\"createdAt\":\"now\"}")?
+    assert entry is .Entry { cursor, message } && cursor == "E1" && message.text == "Done"
+}
+
+test "the live client sends the key and follows a stream" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Api.Live("https://capy.test", "capy_key") } {
+            http.ClientStubCtrl.on_get("/threads/jam_1", 200, "{\"id\":\"jam_1\",\"status\":\"idle\",\"title\":null,\"ask\":null}")
+            assert get_thread("jam_1")?.name() == "Untitled"
+            assert http.ClientStubCtrl.requests()[0].headers.get("authorization") == .Some("Bearer capy_key")
+
+            http.ClientStubCtrl.on_get("/threads/jam_2/stream", 200, "event: run\ndata: {\"phase\":\"start\"}\n\nretry: 2000\n\nevent: done\ndata: {}\n\n")
+            let seen: Vec<Frame> = []
+            follow_run("jam_2", .None) { f =>
+                seen.push(f.clone())
+                true
+            }?
+            assert seen == [Frame.RunStarted, Frame.Done]
+        }
+    }
+}

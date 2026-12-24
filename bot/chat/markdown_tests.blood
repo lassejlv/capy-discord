@@ -1,0 +1,49 @@
+namespace bot
+
+test "links that only open in Capy become their label" {
+    assert to_discord("See [main.rs:4](src/main.rs:4) and [the PR](https://github.com/a/b/pull/1).")
+        == "See main.rs:4 and [the PR](https://github.com/a/b/pull/1)."
+    assert to_discord("`[a](b)` and ![shot](file_1) and [plain] text") == "`[a](b)` and shot and [plain] text"
+    assert to_discord("caf\u{e9} [\u{f8}l](x)") == "caf\u{e9} \u{f8}l"
+}
+
+test "tables become aligned code" {
+    assert to_discord("Before\n\n| Name | N |\n| --- | --: |\n| **a** | 1 |\n| longer | 22 |\n\nAfter")
+        == "Before\n\n```\nName    N\na       1\nlonger  22\n```\n\nAfter"
+}
+
+test "code is left as it is" {
+    let code = "```md\n| a | b |\n[x](y)\n```"
+    assert to_discord(code) == code
+}
+
+test "short text is one message, blank text is none" {
+    assert split_message("hi") == ["hi"]
+    assert split_message(" \n ").is_empty()
+}
+
+test "long code is closed and opened again" {
+    let text = "Intro\n```rust\n${"let x = 1;\n".repeat(400)}```\nEnd"
+    let parts = split_message(text)
+    assert parts.len() == 3
+    for i in 0..parts.len() {
+        assert char_count(parts[i]) <= 2000
+        assert parts[i].count("```") == 2
+    }
+    assert parts[1].starts_with("```rust\n") && parts[2].ends_with("End")
+}
+
+test "nothing is lost and every message fits" (seed: u64, mut random: std.Tape) {
+    let text = ""
+    for _ in 0..random.pick(12) {
+        let words = random.pick(4) * random.pick(200)
+        for _ in 0..words { text.push(if random.pick(9) == 0 { "\u{e6}\u{f8}\u{e5} " } else { "word " }) }
+        text.push("\n")
+    }
+    let total: u64 = 0
+    for part in split_message(text) {
+        assert char_count(part) <= 2000
+        total += std.text.split_whitespace(part).len()
+    }
+    assert total == std.text.split_whitespace(text).len()
+}

@@ -1,0 +1,76 @@
+namespace discord.ws
+
+priv const MASK: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+
+/// An unmasked frame, as a server sends it.
+priv fn server_frame(first: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first)
+    if payload.len < 126 {
+        out.push_byte(payload.len.to_u8())
+    } else {
+        out.push_byte(126)
+        out.push_u16_be(payload.len.to_u16())
+    }
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "a masked text frame matches the example in the RFC" {
+    let out = std.bytes.Bytes.new()
+    encode_into(mut out, .Text, "Hello", MASK)
+    assert std.text.to_hex(out.view_of().to_vec()) == "818537fa213d7f9f4d5158"
+}
+
+test "long payloads use the wider length fields" {
+    let out = std.bytes.Bytes.new()
+    encode_into(mut out, .Text, "a".repeat(200), MASK)
+    assert out.view_of()[1] == 0xfe && out.view_of()[2] == 0 && out.view_of()[3] == 200
+    let big = std.bytes.Bytes.new()
+    encode_into(mut big, .Text, "a".repeat(70000), MASK)
+    assert big.view_of()[1] == 0xff && big.len() == 2 + 8 + 4 + 70000
+}
+
+test "a message split over single bytes comes out whole" {
+    let d = Decoder.new()
+    let wire = server_frame(0x81, "h\u{e9}j")
+    for i in 0..wire.len() {
+        assert d.next()? is .None
+        d.feed([wire[i]])
+    }
+    assert d.next()? == .Some(.Text("h\u{e9}j"))
+    assert d.next()? is .None
+}
+
+test "fragments join, and a ping between them is answered first" {
+    let d = Decoder.new()
+    d.feed(server_frame(0x01, "Hel"))
+    d.feed(server_frame(0x89, "hi"))
+    d.feed(server_frame(0x80, "lo"))
+    assert d.next()? is .Some(Incoming.Ping(_))
+    assert d.next()? == .Some(.Text("Hello"))
+}
+
+test "a close carries its code and reason" {
+    let d = Decoder.new()
+    d.feed(server_frame(0x88, close_payload(4004, "Authentication failed.").view_of()))
+    assert d.next()? == .Some(.Close { code: 4004, reason: "Authentication failed." })
+    d.feed(server_frame(0x88, ""))
+    assert d.next()? == .Some(.Close { code: 1005, reason: "" })
+}
+
+priv fn refusal(wire: [u8]) -> Option<ProtocolError> {
+    let d = Decoder.new()
+    d.feed(wire)
+    (try d.next()).err()
+}
+
+test "broken frames are refused" {
+    assert refusal([0xc1, 0]) == .Some(.ReservedBits)
+    assert refusal([0x83, 0]) == .Some(.UnknownOpcode(3))
+    assert refusal([0x81, 0x80]) == .Some(.MaskedByServer)
+    assert refusal([0x09, 0]) == .Some(.BadControlFrame)
+    assert refusal([0x80, 0]) == .Some(.UnexpectedContinuation)
+    assert refusal([0x81, 1, 0xff]) == .Some(.NotUtf8)
+    assert refusal([0x82, 127, 0, 0, 0, 0, 0x10, 0, 0, 0]) == .Some(.TooLarge(0x10000000))
+}
