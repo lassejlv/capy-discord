@@ -1,0 +1,5 @@
+.blood/
+/capy-bot
+.env
+data/
+*.o
