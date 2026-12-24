@@ -1,0 +1,61 @@
+/// What a command handler gets to work with.
+namespace bot
+
+pub struct Ctx {
+    call: discord.Call,
+    place: Place,
+    /// Unique to this use, for requests Capy should carry out once.
+    id: str,
+}
+
+pub fn Ctx.get(c: Ctx, name: str) -> Option<str> {
+    let v = c.call.find(name)
+    if v is .Some(t) && t.trim().is_empty() { .None } else { v }
+}
+
+pub fn Ctx.need(c: Ctx, name: str) -> str fails { Refusal } { c.get(name) ?? fail refuse("Fill in $name.") }
+
+pub fn Ctx.flag(c: Ctx, name: str) -> Option<bool> { if c.call.find(name) is .Some(t) { .Some(t == "true") } else { .None } }
+
+/// An option picked from a list, as an id.
+pub fn Ctx.pick(c: Ctx, name: str, kind: Kind) -> Option<str> needs { Catalog } fails { capy.Error, Refusal } {
+    if c.get(name) is .Some(typed) { .Some(resolve(kind, typed)?) } else { .None }
+}
+
+pub fn Ctx.must_pick(c: Ctx, name: str, kind: Kind) -> str needs { Catalog } fails { capy.Error, Refusal } {
+    resolve(kind, c.need(name)?)?
+}
+
+/// The thread named in the command, else the one linked to this channel.
+pub fn Ctx.thread(c: Ctx) -> str needs { Catalog, Store } fails { capy.Error, Refusal } {
+    if c.pick("thread", .Threads { project: "" })? is .Some(id) { return id.clone() }
+    if Store.read().link(c.place.channel) is .Some(l) { return l.thread.clone() }
+    fail refuse("No Capy thread is linked here. Pick one with the thread option.")
+}
+
+/// The project named in the command, else the usual one.
+pub fn Ctx.project(c: Ctx) -> str needs { Catalog, Store, DefaultProject } fails { capy.Error, Refusal } {
+    if c.pick("project", .Projects)? is .Some(id) { return id.clone() }
+    usual_project(c.place)? ?? fail refuse("Pick a project, or set your usual one with `/project use`.")
+}
+
+pub struct Pull { repo: str, number: u64 }
+
+/// Reads `owner/repo#12` and `https://github.com/owner/repo/pull/12`.
+pub fn read_pull(text: str) -> Pull fails { Refusal } {
+    let clean = text.trim().replace("https://github.com/", "").replace("/pull/", "#")
+    let parts = clean.split("#")
+    if parts.len() == 2 && parts[0].split("/").len() == 2 {
+        let digits = parts[1].split("/")[0].clone()
+        let n = std.num.parse_u64(digits) ?? 0
+        if n > 0 { return Pull { repo: parts[0].clone(), number: n } }
+    }
+    fail refuse("Write the pull request as owner/repo#12, or paste its address.")
+}
+
+/// Reads "a, b" as two entries.
+pub fn read_repo(c: Ctx) -> Option<str> fails { Refusal } {
+    let given = c.get("repo")
+    if given is .Some(r) && r.split("/").len() != 2 { fail refuse("Write the repository as owner/repo.") }
+    given
+}

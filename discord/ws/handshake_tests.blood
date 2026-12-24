@@ -1,0 +1,24 @@
+namespace discord.ws
+
+test "gateway addresses" {
+    assert Address.parse("wss://gateway.discord.gg/?v=10&encoding=json")?
+        == Address { secure: true, host: "gateway.discord.gg", port: 443, path: "/?v=10&encoding=json" }
+    assert Address.parse("wss://gateway.discord.gg?v=10")?.path == "/?v=10"
+    assert Address.parse("ws://127.0.0.1:8080")? == Address { secure: false, host: "127.0.0.1", port: 8080, path: "/" }
+    assert (try Address.parse("https://discord.com")) is .Err(HandshakeError.BadUrl(_))
+    assert (try Address.parse("ws://host:99999")) is .Err(HandshakeError.BadUrl(_))
+}
+
+test "the accept key matches the example in the RFC" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "a reply is checked before any frame is read" {
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let good = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    assert check_reply("${good}xy", key)? == .Some(good.len())
+    assert check_reply(good[..40], key)? is .None
+    assert (try check_reply(good, "another key")) == .Err(.WrongKey)
+    assert (try check_reply("HTTP/1.1 429 Too Many Requests\r\n\r\n", key)) == .Err(.Refused(429))
+    assert (try check_reply("hello\r\n\r\n", key)) is .Err(HandshakeError.BadReply(_))
+}

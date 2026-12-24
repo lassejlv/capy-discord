@@ -1,0 +1,97 @@
+/// A WebSocket client: an upgraded `Link` that sends and receives whole messages.
+namespace discord.ws
+
+@derive(Eq, Show)
+pub enum Error { Link(LinkError), Handshake(HandshakeError), Protocol(ProtocolError) }
+
+pub linear struct Conn { priv link: Link, priv decoder: Decoder }
+
+priv const SEND_NS: u64 = 10_000_000_000
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    std.sys.Random.bytes(n) catch { _ => fail .Link(.Broken("no randomness")) }
+}
+
+priv fn upgrade(mut link: Link, a: Address, deadline: u64) -> Decoder
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let key = std.enc.base64_str(random_bytes(16)?, .Standard)
+    link.write(upgrade_request(a, key), deadline) catch { e => fail .Link(e) }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let more = link.read(mut rx, deadline) catch { e => fail .Link(e) }
+        if !more { fail .Link(.TimedOut) }
+        let taken = check_reply(rx.view_of(), key) catch { e => fail .Handshake(e) }
+        if taken is .Some(n) {
+            let decoder = Decoder.new()
+            decoder.feed(rx.view_of()[n..])
+            return decoder
+        }
+        continue
+    }
+}
+
+pub fn Conn.open(url: str, deadline: u64) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error }
+{
+    let address = Address.parse(url) catch { e => fail .Handshake(e) }
+    let link = Link.open(address, deadline) catch { e => fail .Link(e) }
+    let ready = try upgrade(mut link, address, deadline)
+    match move ready {
+        .Ok(decoder) => Conn { link, decoder },
+        .Err(e) => {
+            link.close()
+            fail e
+        }
+    }
+}
+
+priv fn Conn.send(mut c: Conn, op: Opcode, payload: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let key = random_bytes(4)?
+    let out = std.bytes.Bytes.new()
+    encode_into(mut out, op, payload, [key[0], key[1], key[2], key[3]])
+    c.link.write(out.view_of(), std.sys.Clock.now() + SEND_NS) catch { e => fail .Link(e) }
+}
+
+pub fn Conn.send_text(mut c: Conn, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    c.send(.Text, text)?
+}
+
+/// The next message, or `.None` once `deadline` passes. Pings are answered here.
+pub fn Conn.receive(mut c: Conn, deadline: u64) -> Option<Incoming>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    loop {
+        let message = c.decoder.next() catch { e => fail .Protocol(e) }
+        match move message {
+            .Some(.Ping(data)) => c.send(.Pong, data)?,
+            .Some(m) => return .Some(m),
+            .None => {
+                let rx = std.bytes.Bytes.new()
+                let more = c.link.read(mut rx, deadline) catch { e => fail .Link(e) }
+                if !more { return .None }
+                c.decoder.feed(rx.view_of())
+            }
+        }
+        continue
+    }
+}
+
+/// Says goodbye with `code` and closes. Discord ends the session on 1000 and 1001 and keeps it for
+/// a resume on any other code.
+pub fn Conn.close(move c: Conn, code: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    c.send(.Close, close_payload(code, "").view_of()) ?? ()
+    let Conn { link, .. } = move c
+    link.close()
+}

@@ -1,0 +1,24 @@
+/// `/capy`: one panel that leads to everything else.
+namespace bot
+
+pub fn home(place: Place) -> Answer needs { capy.Api, Store, Catalog, DefaultProject } fails { capy.Error, Refusal } {
+    let recent = capy.list_threads("", 50, .None)?.items
+    let working: u64 = 0
+    let asking: Vec<Item> = []
+    for t in recent {
+        if t.status == "working" { working += 1 }
+        if t.needs_you == .Some(true) && asking.len() < 4 { asking.push(thread_item(t)) }
+    }
+    let usual = if usual_project(place)? is .Some(p) { "New threads go to ${plain(name_of(.Projects, p))}." } else { "Pick a project and new threads go there." }
+    let now = if working == 0 { "Nothing is running." } else { "${plural(working, "thread")} working." }
+    let here: Vec<discord.Component> = [discord.button(.Primary, "New thread", "ask")]
+    if Store.read().link(place.channel) is .Some(l) { here.push(go("The thread linked here", "show:${l.thread}")) }
+    here.push(go("Projects", "projects"))
+    say("### Capy\n$now $usual${if asking.is_empty() { "" } else { "\n**Waiting for you**" }}")
+        .with_items(move asking)
+        .with_buttons(move here)
+        .with_buttons([
+            go("Threads", "threads::"), go("Captains", "captains"), go("Issues", "issues::"),
+            go("Automations", "automations"), go("Usage", "usage:balance"),
+        ])
+}

@@ -1,0 +1,141 @@
+/// Buttons and menus. Their ids are `verb:argument`, written where the button is made.
+namespace bot
+
+priv fn halves(rest: str) -> (str, str) fails { Refusal } {
+    let pair = std.text.split_once(rest, ":") catch { std.NotFound {} => fail refuse("That button is out of date.") }
+    (pair.before.clone(), pair.after.clone())
+}
+
+/// What was picked in a menu; empty for a button.
+pub fn picked(i: discord.Interaction) -> str {
+    if i.data is .Some(d) { d.values.get_cloned(0) ?? "" } else { "" }
+}
+
+/// Shows another page of the panel, or nothing when `verb` is not a page.
+priv fn show_page(place: Place, verb: str, id: str, rest: str) -> Option<Answer>
+    needs { capy.Api, Store, Catalog, DefaultProject, Drafts, std.sys.Clock }
+    fails { capy.Error, Refusal }
+{
+    let page = match verb {
+        "home" => home(place)?,
+        "threads" => {
+            let (project, cursor) = halves(rest)?
+            threads_page(project, cursor)?
+        }
+        "in-project" => threads_page(if id == "all" { "" } else { id.clone() }, "")?,
+        "show" => thread_card(place, capy.get_thread(id)?),
+        "subagent" => subagent_card(id)?,
+        "captains" => captains_page()?,
+        "captain" => captain_card(place, capy.get_captain(id)?),
+        "crew" => crew_answer(id)?,
+        "digest" => digest_answer(id)?,
+        "issues" => {
+            let (kept, cursor) = halves(rest)?
+            let call = Drafts.get(kept) ?? discord.Call { path: "issue list", options: [] }
+            issues_page(Ctx { call, place: place.clone(), id: "" }, kept, cursor)?
+        }
+        "issue" => issue_card(capy.get_issue(id)?),
+        "notes" => comments_answer(id)?,
+        "automations" => automations_page(.None)?,
+        "automation" => automation_card(capy.get_automation(id)?),
+        "runs" => runs_answer(id)?,
+        "review" => review_answer(read_pull(id)?)?,
+        "folder" => folder_page(id)?,
+        "projects" => projects_page(place)?,
+        "usage" => usage_page(id)?,
+        _ => return .None,
+    }
+    .Some(page)
+}
+
+/// Does what a button or menu says.
+pub fn run_button(i: discord.Interaction, place: Place, verb: str, rest: str) -> Answer
+    needs { capy.Api, discord.Rest, Store, Catalog, DefaultProject, Hub, Drafts, Log, std.sys.Clock }
+    fails { capy.Error, discord.RestError, Refusal }
+{
+    if verb.starts_with("del-") { return delete(verb, rest)? }
+    let choice = picked(i)
+    let id = if rest.is_empty() { choice.clone() } else { rest.clone() }
+    if show_page(place, verb, id, rest)? is .Some(page) { return page.clone() }
+    match verb {
+        "open" => {
+            let t = capy.get_thread(id)?
+            opened(place, open_here(place, id, t.name(), t.visibility == .Some("private"))?)
+        }
+        "talk" => opened(place, open_here(place, id, capy.get_captain(id)?.name, false)?),
+        "halt" => {
+            capy.interrupt(id)?
+            say("Stopped.")
+        }
+        "stop" => {
+            capy.interrupt(id)?
+            thread_card(place, capy.get_thread(id)?).noting("Stopped.")
+        }
+        "archive" => thread_card(place, capy.act_on_thread(id, .Archive)?),
+        "unarchive" => thread_card(place, capy.act_on_thread(id, .Unarchive)?),
+        "more" => more_about(place, rest, choice)?,
+        "now" => {
+            let (thread, event) = halves(rest)?
+            say(if capy.send_now(thread, event)? { "Sent." } else { "Capy had already picked it up." })
+        }
+        "back" => {
+            let (thread, event) = halves(rest)?
+            say(if capy.cancel_message(thread, event)? { "Taken back." } else { "Too late, Capy had already picked it up." })
+        }
+        "start" => {
+            let m = discord.get_message(place.channel, rest)?
+            if m.author.id != place.user { fail refuse("Only the person who asked can pick the project.") }
+            Store.change(.UserProject { user: place.user.clone(), project: choice.clone() })
+            let in_place = discord.Message { guild_id: i.guild_id.clone(), ..m }
+            start_from(in_place, strip_mention(in_place.content, i.application_id), .Some(choice.clone()))?
+            say("Capy is on it in ${plain(name_of(.Projects, choice))}. Change your usual project with `/project use`.")
+        }
+        "use" => {
+            Store.change(.UserProject { user: place.user.clone(), project: id.clone() })
+            projects_page(place)?
+        }
+        "recruit" => {
+            let (captain, thread) = halves(rest)?
+            recruit(captain, thread, true)?
+        }
+        "set-state" | "set-priority" | "set-person" => set_field(rest, verb, choice)?,
+        "fixed" => settle_finding(rest, choice, "resolved")?,
+        "moot" => settle_finding(rest, choice, "irrelevant")?,
+        "auto-run" => run_now(id, i.id)?,
+        "auto-on" => act_on(id, .Enable)?,
+        "auto-off" => act_on(id, .Disable)?,
+        "auto-delete" => act_on(id, .Delete)?,
+        "auto-restore" => act_on(id, .Restore)?,
+        "auto-cancel" => {
+            let (automation, run) = halves(rest)?
+            let _ = capy.cancel_run(automation, run)?
+            runs_answer(automation)?
+        }
+        "batch-run" | "batch-drop" => {
+            let (automation, batch) = halves(rest)?
+            say("The batch is now ${capy.settle_batch(automation, batch, verb == "batch-run")?.status}.")
+        }
+        "keep" => say("Kept."),
+        _ => fail refuse("That button is out of date. Open `/capy` again."),
+    }
+}
+
+priv fn delete(verb: str, rest: str) -> Answer needs { capy.Api, Catalog } fails { capy.Error, Refusal } {
+    match verb {
+        "del-state" => {
+            let (id, to) = halves(rest)?
+            let _ = capy.delete_state(id, if to.is_empty() { .None } else { .Some(to) })?
+        }
+        "del-label" => capy.delete_label(rest)?,
+        "del-rule" => capy.delete_rule(rest)?,
+        "del-filter" => capy.delete_filter(rest)?,
+        "del-ignored" => capy.delete_ignored_paths(rest)?,
+        "del-var" => {
+            let (project, name) = halves(rest)?
+            capy.delete_variable(project, name)?
+        }
+        _ => fail refuse("That button is out of date."),
+    }
+    Catalog.refresh()
+    say("Deleted.")
+}

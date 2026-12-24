@@ -1,0 +1,56 @@
+/// Decides which linked channels are being followed. Following holds a connection open to Capy for
+/// as long as a run lasts, so each channel is followed at most once at a time.
+namespace bot
+
+@derive(Copy, Eq, Show)
+priv enum Turn { Once, Again }
+
+pub shareable service Hub {
+    /// Follow `channel` now, or once more when the run being followed ends.
+    fn wake(channel: str)
+    /// The next channel to follow. `.None` when the program is stopping.
+    fn next() -> Option<str>
+    /// Ends a turn. True when `wake` was called meanwhile, and the same follower goes again.
+    fn done(channel: str) -> bool
+    fn is_following(channel: str) -> bool
+    fn stop()
+    fn is_stopping() -> bool
+}
+
+priv fn join_queue(turns: std.sync.Mutex<Map<str, Turn>>, channel: str) -> bool {
+    turns.with { mut t =>
+        let known = t.contains(channel)
+        t.insert(channel.clone(), if known { .Again } else { .Once })
+        !known
+    }
+}
+
+priv fn finish_turn(turns: std.sync.Mutex<Map<str, Turn>>, channel: str) -> bool {
+    turns.with { mut t =>
+        let again = t.lookup(channel) is .Some(.Again)
+        if again { t.insert(channel.clone(), .Once) } else { let _ = t.remove(channel) }
+        again
+    }
+}
+
+priv fn close_queue(move queue: std.sync.Channel<str>) { std.sync.Channel.release(move queue) }
+
+priv fn close_turns(move turns: std.sync.Mutex<Map<str, Turn>>) { let _ = std.sync.Mutex.into_inner(move turns) }
+
+pub layer Hub.Live: Hub {
+    let queue: std.sync.Channel<str> = std.sync.Channel.new(0)
+    let turns: std.sync.Mutex<Map<str, Turn>> = std.sync.Mutex.new(Map.new())
+    let stopping: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    defer close_queue(move queue)
+    defer close_turns(move turns)
+
+    fn wake(channel: str) { if join_queue(turns, channel) { let _ = queue.try_send(channel.clone()) } }
+    fn next() -> Option<str> { (try queue.recv()).ok() }
+    fn done(channel: str) -> bool { finish_turn(turns, channel) }
+    fn is_following(channel: str) -> bool { turns.with { mut t => t.contains(channel) } }
+    fn stop() {
+        stopping.store(true, .Release)
+        std.sync.Channel.close(queue)
+    }
+    fn is_stopping() -> bool { stopping.load(.Acquire) }
+}

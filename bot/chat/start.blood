@@ -1,0 +1,106 @@
+/// Starting Capy threads and tying them to Discord channels.
+namespace bot
+
+/// Who is talking and where. `parent` is the channel a Discord thread belongs to.
+@derive(Eq, Show)
+pub struct Place {
+    user: str,
+    name: str,
+    channel: str,
+    kind: u64,
+    parent: Option<str> = .None,
+    guild: Option<str> = .None,
+}
+
+pub fn Place.is_thread(p: Place) -> bool { p.kind >= discord.ANNOUNCEMENT_THREAD && p.kind <= discord.PRIVATE_THREAD }
+pub fn Place.is_dm(p: Place) -> bool { p.kind == discord.DM }
+
+/// The choices behind a new thread. Whatever is missing, Capy decides.
+@derive(Eq, Show)
+pub struct Opening {
+    prompt: str,
+    /// Repeating a request with the same id answers the same thread.
+    request: str,
+    project: Option<str> = .None,
+    title: Option<str> = .None,
+    model: Option<str> = .None,
+    effort: Option<str> = .None,
+    size: Option<str> = .None,
+    captain: Option<str> = .None,
+    dock: Option<str> = .None,
+    hidden: bool = false,
+}
+
+/// The project named by hand.
+pub shareable service DefaultProject { fn get() -> Option<str> }
+pub layer DefaultProject.Of(project: Option<str>): DefaultProject { fn get() -> Option<str> { project.clone() } }
+
+/// What the channel uses, else what the person uses, else the bot's own default, else the only one.
+pub fn usual_project(p: Place) -> Option<str> needs { Store, Catalog, DefaultProject } fails { capy.Error, Refusal } {
+    let m = Store.read()
+    if m.channel_projects.lookup(p.channel) is .Some(id) { return .Some(id.clone()) }
+    if p.parent is .Some(parent) && m.channel_projects.lookup(parent) is .Some(id) { return .Some(id.clone()) }
+    if m.user_projects.lookup(p.user) is .Some(id) { return .Some(id.clone()) }
+    if DefaultProject.get() is .Some(typed) { return .Some(resolve(.Projects, typed)?) }
+    let all = Catalog.list(.Projects)?
+    if all.len() == 1 { .Some(all[0].value.clone()) } else { .None }
+}
+
+/// Creates the Capy thread. The project must be settled by now.
+pub fn open_thread(p: Place, o: Opening) -> capy.Thread needs { capy.Api, Store, Catalog } fails { capy.Error, Refusal } {
+    let model: Option<capy.ModelChoice> = if o.model is .Some(typed) {
+        .Some(capy.ModelChoice { model_id: resolve(.Models, typed)?, reasoning_mode: o.effort.clone() })
+    } else {
+        if o.effort is .Some(_) { fail refuse("Pick a model as well: how hard to think is a setting of the model.") }
+        .None
+    }
+    let hidden: Option<str> = if o.hidden { .Some("private") } else { .None }
+    capy.create_thread(capy.NewThread {
+        request_id: o.request.clone(),
+        message: o.prompt.clone(),
+        project_id: o.project.clone(),
+        title: o.title.clone(),
+        model,
+        machine_size: o.size.clone(),
+        dock: o.dock.clone(),
+        author_id: Store.read().members.lookup(p.user),
+        visibility: hidden,
+        captain_id: o.captain.clone(),
+    })?
+}
+
+/// Mirrors `thread` in `channel` from `cursor` on, and starts following it.
+pub fn tie(channel: str, thread: str, owner: str, cursor: Option<str>) needs { Store, Hub } {
+    Store.change(.Add(Link { channel: channel.clone(), thread: thread.clone(), owner: owner.clone(), cursor: cursor.clone() }))
+    Hub.wake(channel)
+}
+
+/// Later than any event id, to read a transcript from its end.
+pub const END: str = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+
+/// Where a transcript stands: the newest entry to continue after, and the agent's last reply.
+@derive(Eq, Show)
+pub struct Tail { cursor: Option<str> = .None, reply: Option<str> = .None }
+
+/// Reads backwards until both are known. Tool entries carry the id of their call, which is no
+/// cursor, so they are passed over.
+pub fn read_tail(thread: str) -> Tail needs { capy.Api } fails { capy.Error } {
+    let tail = Tail {}
+    let before = END.clone()
+    for _ in 0..10 {
+        let page = capy.messages_before(thread, before, 100)?
+        let i = page.items.len()
+        while i > 0 {
+            i -= 1
+            if page.items[i].source == "tool" { continue }
+            if tail.cursor is .None { tail.cursor = .Some(page.items[i].id.clone()) }
+            if page.items[i].source == "assistant" {
+                tail.reply = .Some(page.items[i].text.clone())
+                return tail
+            }
+        }
+        let .Some(next) = page.before_cursor else { break }
+        before = next.clone()
+    }
+    tail
+}

@@ -1,0 +1,112 @@
+/// What the bot remembers: which Discord channel mirrors which Capy thread, and what people chose.
+/// It lives in one JSON file, written whole after every change.
+namespace bot
+
+/// A channel, thread or DM that mirrors a Capy thread.
+@derive(Eq, Show, std.Json)
+pub struct Link {
+    channel: str,
+    thread: str,
+    /// The Discord user who started it, told when Capy needs something.
+    owner: str,
+    /// The last transcript entry shown here.
+    cursor: Option<str> = .None,
+    muted: bool = false,
+    /// The last question passed on, so it is asked once.
+    asked: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Memory {
+    links: Vec<Link> = [],
+    channel_projects: Map<str, str> = Map.new(),
+    user_projects: Map<str, str> = Map.new(),
+    /// Discord user to Capy member.
+    members: Map<str, str> = Map.new(),
+}
+
+/// One change to what is remembered.
+@derive(Eq, Show)
+pub enum Change {
+    Add(Link),
+    Remove { channel: str },
+    Seen { channel: str, cursor: str },
+    Mute { channel: str, muted: bool },
+    Asked { channel: str, key: str },
+    ChannelProject { channel: str, project: str },
+    UserProject { user: str, project: str },
+    Member { user: str, member: str },
+}
+
+priv fn position(m: Memory, channel: str) -> Option<u64> {
+    for i in 0..m.links.len() { if m.links[i].channel == channel { return .Some(i) } }
+    .None
+}
+
+pub fn Memory.apply(mut m: Memory, c: Change) {
+    match c {
+        .Add(link) => {
+            if position(m, link.channel) is .Some(i) { m.links[i] = link.clone() } else { m.links.push(link.clone()) }
+        }
+        .Remove { channel } => m.links.retain { l => l.channel != channel },
+        .Seen { channel, cursor } => if position(m, channel) is .Some(i) { m.links[i].cursor = .Some(cursor.clone()) },
+        .Mute { channel, muted } => if position(m, channel) is .Some(i) { m.links[i].muted = muted },
+        .Asked { channel, key } => if position(m, channel) is .Some(i) { m.links[i].asked = key.clone() },
+        .ChannelProject { channel, project } => m.channel_projects.insert(channel.clone(), project.clone()),
+        .UserProject { user, project } => m.user_projects.insert(user.clone(), project.clone()),
+        .Member { user, member } => m.members.insert(user.clone(), member.clone()),
+    }
+}
+
+pub fn Memory.link(m: Memory, channel: str) -> Option<Link> {
+    if position(m, channel) is .Some(i) { .Some(m.links[i].clone()) } else { .None }
+}
+
+pub shareable service Store {
+    fn read() -> Memory
+    fn change(c: Change)
+}
+
+priv fn change_and_save(state: std.sync.Mutex<Memory>, path: str, c: Change) needs { std.sys.Fs, Log } {
+    let saved = state.with { mut m =>
+        m.apply(c)
+        try {
+            std.sys.Fs.write_atomic(path, std.json.encode(m))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    if !saved { Log.note("could not save $path") }
+}
+
+priv fn forget_memory(move state: std.sync.Mutex<Memory>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+/// Remembers in the file at `path`, starting from what it held.
+pub layer Store.File(move path: str, move start: Memory): Store needs { std.sys.Fs, Log } {
+    let state: std.sync.Mutex<Memory> = std.sync.Mutex.new(start)
+    defer forget_memory(move state)
+
+    fn read() -> Memory { state.with { mut m => m.clone() } }
+    fn change(c: Change) { change_and_save(state, path, c) }
+}
+
+/// The remembered state at `path`; empty when there is no file yet.
+pub fn load_memory(path: str) -> Memory
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    if !std.sys.Fs.exists(path)? {
+        let folder = std.path.parent(path) catch { std.NotFound {} => "." }
+        std.sys.Fs.make_dir_all(folder)?
+        return Memory {}
+    }
+    std.json.decode<Memory>(std.sys.Fs.read_text(path)?)?
+}
+
+/// One line about something an operator may want to know. Never message text, never a secret.
+pub shareable service Log { fn note(line: str) }
+
+pub layer Log.Stderr: Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn note(line: str) { std.sys.Stdio.eprintln("${std.time.format_rfc3339(std.sys.Clock.wall())} $line") }
+}
+
+pub layer Log.Quiet: Log { fn note(_line: str) {} }

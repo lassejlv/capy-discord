@@ -1,0 +1,154 @@
+/// `/automation`.
+namespace bot
+
+priv fn trigger_text(t: capy.Trigger) -> str {
+    if t.cron is .Some(cron) { return "`$cron` ${t.timezone ?? ""}".trim() }
+    let kind = t.kind.replace("_", " ")
+    if t.event is .Some(e) { "$kind ${e.replace("_", " ")}" } else { kind }
+}
+
+priv fn state_of(a: capy.Automation) -> str { if a.deleted { "deleted" } else if a.enabled { "on" } else { "off" } }
+
+pub fn automation_card(a: capy.Automation) -> Answer needs { Catalog } {
+    let out = "### ${plain(a.name)}\n"
+    if a.description is .Some(d) { out.push("$d\n") }
+    out.push("${discord.clip(a.prompt, 2500)}\n")
+    if a.webhook_url is .Some(url) { out.push("**Webhook address, shown only this once:** ||$url||\n") }
+    let when = std.text.join([trigger_text(t) for t in a.triggers], ", ")
+    out.push("-# ${state_of(a)}, ${plain(name_of(.Projects, a.project_id))}${if when.is_empty() { "" } else { ", runs on $when" }}")
+    let back = go("All automations", "automations")
+    if a.deleted { return say(out).with_buttons([discord.button(.Primary, "Restore", "auto-restore:${a.id}"), back]) }
+    say(out).with_buttons([
+        discord.button(.Primary, "Run now", "auto-run:${a.id}"),
+        if a.enabled { go("Turn off", "auto-off:${a.id}") } else { go("Turn on", "auto-on:${a.id}") },
+        go("Edit", "edit-auto:${a.id}"),
+        go("Runs", "runs:${a.id}"),
+        discord.button(.Danger, "Delete", "auto-delete:${a.id}"),
+    ]).with_buttons([back, go("Refresh", "automation:${a.id}")])
+}
+
+pub fn automations_page(project: Option<str>) -> Answer needs { capy.Api } fails { capy.Error } {
+    let all = capy.list_automations(project, .None)?.items
+    let items: Vec<Item> = []
+    for a in all {
+        if items.len() == PAGE { break }
+        let when = std.text.join([trigger_text(t) for t in a.triggers], ", ")
+        items.push(item("**${plain(a.name)}**\n-# ${state_of(a)}, $when", "Open", "automation:${a.id}"))
+    }
+    let out = say(if all.is_empty() { "### Automations\nNone yet." } else { "### Automations" }).with_items(move items)
+    if all.len() > PAGE {
+        out = out.with_buttons([discord.select("automation", "The rest", [discord.SelectOption { label: discord.clip(a.name, 100), value: a.id.clone() } for a in all.slice(PAGE, all.len())])])
+    }
+    out.with_buttons([discord.button(.Primary, "New automation", "new-auto"), go("Home", "home")])
+}
+
+priv fn run_line(r: capy.Run) -> str {
+    let why = if r.failure is .Some(f) { ": $f" } else { "" }
+    "${ago(r.created_at)} ${r.status}$why"
+}
+
+pub fn runs_answer(id: str) -> Answer needs { capy.Api } fails { capy.Error } {
+    let items: Vec<Item> = []
+    for r in capy.list_runs(id, PAGE)? {
+        let button: Option<discord.Component> = if r.status == "queued" { .Some(go("Cancel", "auto-cancel:$id:${r.id}")) } else if r.jam_id is .Some(t) { .Some(go("Open", "show:$t")) } else { .None }
+        items.push(Item { text: run_line(r), button })
+    }
+    say(if items.is_empty() { "### Runs\nIt hasn't run yet." } else { "### Runs" }).with_items(move items).with_buttons([go("Back", "automation:$id")])
+}
+
+pub fn act_on(id: str, action: capy.AutomationAction) -> Answer needs { capy.Api, Catalog } fails { capy.Error } {
+    let a = capy.act_on_automation(id, action)?
+    Catalog.refresh()
+    automation_card(a)
+}
+
+pub fn run_now(id: str, request: str) -> Answer needs { capy.Api } fails { capy.Error } {
+    let r = capy.trigger_automation(id, "$OWN_KEY$request")?
+    runs_answer(id)?.noting("Started, ${r.status}.")
+}
+
+priv fn model_of(c: Ctx) -> Option<capy.ModelChoice> needs { Catalog } fails { capy.Error, Refusal } {
+    if c.pick("model", .Models)? is .Some(m) { .Some(capy.ModelChoice { model_id: m.clone() }) } else { .None }
+}
+
+priv fn schedule_of(c: Ctx) -> Option<capy.NewTrigger> {
+    if c.get("cron") is .Some(cron) { .Some(capy.on_schedule(cron, c.get("timezone") ?? "UTC")) } else { .None }
+}
+
+/// The triggers after a change of schedule; `.None` when nothing changes. Capy replaces the whole
+/// set, so an automation that also runs on something else is left for the app.
+pub fn reschedule(a: capy.Automation, cron: Option<str>, zone: Option<str>) -> Option<Vec<capy.NewTrigger>> fails { Refusal } {
+    let .Some(wanted) = cron else { return .None }
+    let clock = if zone is .Some(z) { z.clone() } else if !a.triggers.is_empty() { (a.triggers[0].timezone ?? "UTC").clone() } else { "UTC" }
+    let same = a.triggers.any { t => (t.cron ?? "") == wanted && (t.timezone ?? "") == clock }
+    if same { return .None }
+    if a.triggers.len() > 1 || a.triggers.any({ t => t.kind != "schedule" }) {
+        fail refuse("This automation runs on more than one schedule. Change when it runs in Capy, so the other triggers stay.")
+    }
+    .Some([capy.on_schedule(wanted, clock)])
+}
+
+pub fn automation_commands(c: Ctx, name: str) -> Answer
+    needs { capy.Api, Store, Catalog, DefaultProject }
+    fails { capy.Error, Refusal }
+{
+    if name == "list" { return automations_page(c.pick("project", .Projects)?)? }
+    if name == "create" {
+        let triggers: Vec<capy.NewTrigger> = []
+        if schedule_of(c) is .Some(t) { triggers.push(t.clone()) }
+        if c.flag("webhook") == .Some(true) { triggers.push(capy.on_webhook()) }
+        if triggers.is_empty() { fail refuse("Say when it runs: give it a cron, or turn on webhook.") }
+        return create_automation(c.need("name")?, c.need("prompt")?, c.project()?, move triggers, model_of(c)?, c.id)?
+    }
+    if name == "restore" { return act_on(c.need("automation")?, .Restore)? }
+    let id = c.must_pick("automation", .Automations)?
+    match name {
+        "show" => automation_card(capy.get_automation(id)?),
+        "edit" => {
+            let triggers = reschedule(capy.get_automation(id)?, c.get("cron"), c.get("timezone"))?
+            let changed = capy.AutomationFields { name: c.get("name"), prompt: c.get("prompt"), triggers, model: model_of(c)? }
+            let a = capy.update_automation(id, changed)?
+            Catalog.refresh()
+            automation_card(a)
+        }
+        "run" => run_now(id, c.id)?,
+        "runs" => runs_answer(id)?,
+        "enable" => act_on(id, .Enable)?,
+        "disable" => act_on(id, .Disable)?,
+        "delete" => act_on(id, .Delete)?,
+        "webhook" => say("The old address no longer works. The new one, shown only this once: ||${capy.rotate_webhook(id)?}||"),
+        "batches" => batches_answer(id)?,
+        _ => fail refuse("I don't know that command."),
+    }
+}
+
+pub fn create_automation(name: str, prompt: str, project: str, move triggers: Vec<capy.NewTrigger>, model: Option<capy.ModelChoice>, request: str) -> Answer
+    needs { capy.Api, Catalog }
+    fails { capy.Error }
+{
+    let made = capy.create_automation(capy.AutomationFields {
+        request_id: .Some("$OWN_KEY$request"),
+        project_id: .Some(project.clone()),
+        name: .Some(name.clone()),
+        prompt: .Some(prompt.clone()),
+        triggers: .Some(triggers),
+        model: model.clone(),
+    })?
+    Catalog.refresh()
+    automation_card(made).noting("Created.")
+}
+
+priv fn batches_answer(id: str) -> Answer needs { capy.Api } fails { capy.Error } {
+    let all = capy.list_batches(id)?
+    if all.is_empty() { return say("No batches.") }
+    let a = say(std.text.join([("${plural(b.event_count, "call")}, ${b.status}, last ${ago(b.last_event_at)}") for b in all], "\n"))
+    for b in all {
+        if b.status == "collecting" {
+            return a.with_buttons([
+                discord.button(.Primary, "Run the newest now", "batch-run:$id:${b.id}"),
+                discord.button(.Danger, "Drop it", "batch-drop:$id:${b.id}"),
+            ])
+        }
+    }
+    a
+}

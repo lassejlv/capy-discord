@@ -1,0 +1,80 @@
+namespace bot
+
+priv fn written(content: str) -> discord.Message {
+    discord.Message {
+        id: "55",
+        channel_id: "5",
+        guild_id: .Some("1"),
+        author: discord.User { id: "7", username: "lasse", global_name: .Some("Lasse") },
+        content: content.clone(),
+        mentions: if content.contains("<@9>") { [discord.User { id: "9", username: "capy", bot: true }] } else { [] },
+    }
+}
+
+priv fn linked() -> Option<Link> { .Some(Link { channel: "5", thread: "jam_1", owner: "7" }) }
+
+test "a mention starts a thread, other talk is left alone" {
+    assert read_intent(written("<@9> fix the build"), .None, "9", true) == .Start("fix the build")
+    assert read_intent(written("fix the build"), .None, "9", true) == .Ignore
+    assert read_intent(written("<@9>"), .None, "9", true) == .Do(.Help)
+    let direct = discord.Message { guild_id: .None, ..written("hello") }
+    assert read_intent(direct, .None, "9", true) == .Start("hello")
+}
+
+test "strangers are turned away and spend nothing" {
+    assert read_intent(written("<@9> hi"), .None, "9", false) == .TurnAway
+    assert read_intent(written("hi"), linked(), "9", false) == .Ignore
+    assert !Guests { people: [], roles: [] }.allow("7", ["r"])
+    assert Guests { people: [], roles: ["r"] }.allow("7", ["r"]) && Guests { people: ["7"], roles: [] }.allow("7", [])
+}
+
+test "bots and system messages are ignored" {
+    let m = written("<@9> hi")
+    assert read_intent(discord.Message { kind: 7, ..m.clone() }, linked(), "9", true) == .Ignore
+    assert read_intent(discord.Message { author: discord.User { id: "8", username: "b", bot: true }, ..m }, linked(), "9", true) == .Ignore
+}
+
+test "a linked channel listens, with ways to opt out" {
+    assert read_intent(written("and the tests?"), linked(), "9", true) == .Tell("and the tests?")
+    assert read_intent(written("Stop"), linked(), "9", true) == .Do(.Stop)
+    assert read_intent(written("<@9> !mute"), linked(), "9", true) == .Do(.Mute)
+    assert read_intent(written("stop the server please"), linked(), "9", true) == .Tell("stop the server please")
+    assert read_intent(written("aside lunch?"), linked(), "9", true) == .Ignore
+    let to_bo = discord.Message { mentions: [discord.User { id: "3", username: "bo" }], ..written("<@3> look") }
+    assert read_intent(to_bo, linked(), "9", true) == .Ignore
+    let muted_link: Option<Link> = .Some(Link { channel: "5", thread: "jam_1", owner: "7", muted: true })
+    assert read_intent(written("hello"), muted_link, "9", true) == .Ignore
+    assert read_intent(written("<@9> hello"), muted_link, "9", true) == .Tell("hello")
+}
+
+test "a reply carries what it answers" {
+    let m = discord.Message {
+        referenced_message: .Some(discord.Quoted { id: "1", author: discord.User { id: "3", username: "bo" }, content: "it broke\ntwice" }),
+        attachments: [discord.Attachment { id: "1", filename: "log.txt", size: 3, url: "https://cdn.test/log.txt" }],
+        ..written("why?")
+    }
+    assert compose(m, "why?", false) == "In reply to bo:\n> it broke\n> twice\n\nwhy?"
+    assert compose(m, "why?", true).ends_with("- log.txt: https://cdn.test/log.txt")
+}
+
+test "a mention becomes a linked thread, and the next message goes to Capy" {
+    provide { discord.Rest.Memory, capy.Api.Memory, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test, Log.Quiet, Hub.Live, DefaultProject.Of(.None) } {
+        provide { Store.File("/bot.json", Memory {}), Catalog.Kept } {
+            let guests = Guests { people: ["7"], roles: [] }
+            capy.ApiScript.answer("GET /projects", .Ok("{\"items\":[{\"id\":\"project_1\",\"name\":\"termy\",\"code\":\"T\"}]}"))
+            capy.ApiScript.answer("POST /threads", .Ok("{\"id\":\"jam_1\",\"status\":\"working\"}"))
+            discord.RestScript.answer("POST /channels/5/messages/55/threads", .Ok("{\"id\":\"600\",\"type\":11}"))
+            on_message(written("<@9> fix the build"), "9", guests)
+            assert Store.read().link("600") is .Some(l) && l.thread == "jam_1" && l.owner == "7"
+            assert Hub.next() == .Some("600")
+            let created = capy.ApiScript.sent()
+            assert created[1].body == "{\"requestId\":\"discord-55\",\"message\":\"fix the build\",\"projectId\":\"project_1\"}"
+
+            capy.ApiScript.answer("POST /threads/jam_1/message", .Ok("{\"id\":\"E2\",\"deduped\":false}"))
+            on_message(discord.Message { id: "56", channel_id: "600", ..written("and lint") }, "9", guests)
+            let told = capy.ApiScript.sent()
+            assert told[2].path == "/threads/jam_1/message"
+            assert told[2].body == "{\"text\":\"and lint\",\"delivery\":\"steer\",\"clientKey\":\"discord-56\"}"
+        }
+    }
+}

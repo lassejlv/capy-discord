@@ -1,0 +1,50 @@
+/// A Capy that answers from memory, for tests.
+namespace capy
+
+priv struct Script { sent: Vec<Request>, answers: Vec<(str, Result<str, Error>)>, frames: Vec<Frame> }
+
+/// Looks inside `Api.Memory`.
+pub shareable service ApiScript {
+    fn sent() -> Vec<Request>
+    /// Answers requests whose `METHOD path` contains `part`. The latest match wins.
+    fn answer(part: str, reply: Result<str, Error>)
+    /// What every stream plays before it ends.
+    fn play(frames: [Frame])
+}
+
+priv fn reply_to(state: std.sync.Mutex<Script>, req: Request) -> str fails { Error } {
+    let line = "${req.method} ${req.path}"
+    let found = state.with { mut s =>
+        s.sent.push(req.clone())
+        find_answer(s, line)
+    }
+    found?
+}
+
+priv fn find_answer(s: Script, line: str) -> Result<str, Error> {
+    let i = s.answers.len()
+    while i > 0 {
+        i -= 1
+        if line.contains(s.answers[i].0) { return s.answers[i].1.clone() }
+    }
+    .Err(.NotFound { what: "scripted answer for $line" })
+}
+
+priv fn drop_script(move state: std.sync.Mutex<Script>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+pub layer Api.Memory: Api, ApiScript {
+    let state: std.sync.Mutex<Script> = std.sync.Mutex.new(Script { sent: [], answers: [], frames: [] })
+    defer drop_script(move state)
+
+    fn send(req: Request) -> str fails { Error } { reply_to(state, req)? }
+    fn stream(_path: str, _after: Option<str>, on_frame: |Frame| -> bool) fails { Error } {
+        let frames = state.with { mut s => s.frames.clone() }
+        for f in frames { if !on_frame(f) { return } }
+    }
+    fn sent() -> Vec<Request> { state.with { mut s => s.sent.clone() } }
+    fn answer(part: str, reply: Result<str, Error>) { state.with { mut s => s.answers.push((part.clone(), reply.clone())) } }
+    fn play(frames: [Frame]) {
+        let copy = frames.to_vec()
+        state.with { mut s => s.frames = copy.clone() }
+    }
+}

@@ -1,0 +1,192 @@
+/// `/project`, `/folder`, `/usage`, `/models`, `/docks` and `/me`.
+namespace bot
+
+/// Every project, with a button that makes it the usual one.
+pub fn projects_page(place: Place) -> Answer needs { capy.Api, Store, Catalog, DefaultProject } fails { capy.Error, Refusal } {
+    let usual = usual_project(place)?
+    let all = capy.list_projects()?
+    let items: Vec<Item> = []
+    for p in all {
+        if items.len() == PAGE { break }
+        let mine = usual == .Some(p.id.clone())
+        let button = if mine { go("Your usual", "use:${p.id}").off() } else { go("Use", "use:${p.id}") }
+        items.push(Item { text: "**${plain(p.name)}**\n-# ${p.code}, ${plural(p.repos.len(), "repo")}", button: .Some(button) })
+    }
+    let a = say("### Projects\nNew threads go to your usual project unless you pick another.").with_items(move items)
+    if all.len() > PAGE {
+        a = a.with_buttons([discord.select("use", "The rest", [discord.SelectOption { label: discord.clip(p.name, 100), value: p.id.clone() } for p in all.slice(PAGE, all.len())])])
+    }
+    a.with_buttons([go("Home", "home")])
+}
+
+pub fn project_commands(c: Ctx, name: str) -> Answer
+    needs { capy.Api, Store, Catalog, DefaultProject }
+    fails { capy.Error, Refusal }
+{
+    if name == "list" { return projects_page(c.place)? }
+    let id = c.project()?
+    match name {
+        "show" => {
+            let p = capy.get_project(id)?
+            let out = "### ${plain(p.name)}\n-# ${p.code}\n"
+            if p.description is .Some(d) { out.push("$d\n") }
+            for r in p.repos { out.push("[${r.repo_full_name}](https://github.com/${r.repo_full_name}) from ${r.base_branch}\n") }
+            say(out)
+        }
+        "use" => {
+            let here = c.get("for") == .Some("this channel")
+            let channel = if c.place.is_thread() { (c.place.parent ?? c.place.channel).clone() } else { c.place.channel.clone() }
+            Store.change(if here { .ChannelProject { channel, project: id.clone() } } else { .UserProject { user: c.place.user.clone(), project: id.clone() } })
+            say("New threads ${if here { "from this channel" } else { "you start" }} go to ${plain(name_of(.Projects, id))}.")
+        }
+        "variables" => {
+            let all = capy.list_variables(id)?
+            if all.is_empty() { return say("No environment variables in ${plain(name_of(.Projects, id))}.") }
+            say(std.text.join([("`${v.name}` ${v.description ?? ""}").trim() for v in all], "\n"))
+        }
+        "variable-delete" => {
+            let variable = c.need("name")?
+            confirm("`$variable` from ${plain(name_of(.Projects, id))}", "del-var:$id:$variable")?
+        }
+        _ => fail refuse("I don't know that command."),
+    }
+}
+
+pub fn folder_page(id: str) -> Answer needs { capy.Api, Catalog } fails { capy.Error } {
+    let threads = capy.folder_threads(id)?.items
+    say("### ${plain(name_of(.Folders, id))}${if threads.is_empty() { "\nEmpty." } else { "" }}")
+        .with_items([thread_item(t) for t in threads.slice(0, std.num.min(threads.len(), PAGE))])
+}
+
+pub fn folder_commands(c: Ctx, name: str) -> Answer needs { capy.Api, Store, Catalog } fails { capy.Error, Refusal } {
+    if name == "list" {
+        let all = capy.list_folders()?
+        let items = [item("**${plain(f.title())}**\n-# ${f.visibility}, for ${f.section}", "Open", "folder:${f.id}") for f in all.slice(0, std.num.min(all.len(), PAGE))]
+        return say(if all.is_empty() { "### Folders\nNone." } else { "### Folders" }).with_items(move items)
+    }
+    let id = c.must_pick("folder", .Folders)?
+    let title = plain(name_of(.Folders, id))
+    match name {
+        "show" => folder_page(id)?,
+        "add" => {
+            capy.file_thread(id, c.thread()?, true)?
+            say("Filed in $title.")
+        }
+        "remove" => {
+            capy.file_thread(id, c.thread()?, false)?
+            say("Taken out of $title.")
+        }
+        _ => fail refuse("I don't know that command."),
+    }
+}
+
+/// The three views of spend, with the one on screen switched off.
+priv fn with_tabs(move a: Answer, now: str) -> Answer {
+    let tabs: Vec<discord.Component> = []
+    for t in [("Balance", "balance"), ("By model", "report"), ("By day", "daily")] {
+        let b = go(t.0, "usage:${t.1}")
+        tabs.push(if t.1 == now { b.off() } else { b })
+    }
+    tabs.push(go("Home", "home"))
+    a.with_buttons(move tabs)
+}
+
+/// One view of spend, by its name.
+pub fn usage_page(view: str) -> Answer needs { capy.Api, Catalog, std.sys.Clock } fails { capy.Error } {
+    match view {
+        "report" => report_answer(.None, .None)?,
+        "daily" => daily_answer(7)?,
+        _ => balance_answer()?,
+    }
+}
+
+priv fn balance_answer() -> Answer needs { capy.Api } fails { capy.Error } {
+    let b = capy.usage_balance()?
+    let out = if b.unlimited { "### ${dollars(b.used_dollars)} used\nNo limit\n" } else {
+        "### ${dollars(b.remaining_dollars)} left\nof ${dollars(b.granted_dollars)} this period\n"
+    }
+    for i in b.included { out.push("${count_text(i.used)} of ${count_text(i.granted)} ${i.feature.replace("_", " ")} used\n") }
+    if b.resets_at is .Some(at) { out.push("-# Resets ${ago(at)}") }
+    with_tabs(say(out), "balance")
+}
+
+priv fn cents(a: capy.Amount) -> i64 { (amount(a) * 100.0).to_i64() }
+
+priv fn amount(a: capy.Amount) -> f64 { a.value() ?? 0.0 }
+
+priv fn report_answer(from: Option<str>, to: Option<str>) -> Answer needs { capy.Api, Catalog } fails { capy.Error } {
+    let u = capy.usage_report(from, to)?
+    let out = "### ${dollars(u.totals.billed_dollars)}\nfrom ${day(u.from)} to ${day(u.to)}\n"
+    out.push("Models ${dollars(u.totals.llm_dollars)}, machines ${dollars(u.totals.vm_dollars)}, images ${dollars(u.totals.image_dollars)}, token fees ${dollars(u.totals.standalone_token_fee_dollars)}\n")
+    out.push("${count_text(u.tokens.input_tokens)} tokens in, ${count_text(u.tokens.output_tokens)} out\n")
+    let models = u.models.clone()
+    models.sort_by { x, y => cents(y.dollars).cmp(cents(x.dollars)) }
+    if !models.is_empty() { out.push("\n**By model**\n") }
+    for m in models { out.push("${plain(m.label)}: ${dollars(m.dollars)}${if m.unbilled { ", on your own plan" } else { "" }}\n") }
+    if u.members.len() > 1 { out.push("\n**By person**\n") }
+    if u.members.len() > 1 {
+        for m in u.members { out.push("${if m.principal_user_id is .Some(id) { plain(name_of(.People, id)) } else { "Other" }}: ${dollars(m.billed_dollars)}\n") }
+    }
+    with_tabs(say(out), "report")
+}
+
+priv fn daily_answer(days: i64) -> Answer needs { capy.Api, std.sys.Clock } fails { capy.Error } {
+    let now = std.sys.Clock.wall()
+    let from = std.time.Timestamp { ns: now.ns - (days - 1) * 86_400_000_000_000 }
+    let start = "${std.time.format_rfc3339(from)[..10]}T00:00:00Z"
+    let page = capy.usage_by_day(start, std.time.format_rfc3339(now), .None)?
+    let out = "### Day by day\n```\n"
+    let total: f64 = 0.0
+    for b in page.items {
+        total += amount(b.billed_dollars)
+        out.push("${b.start[..10]}  ")
+        std.text.push_pad_start(mut out, dollars(b.billed_dollars), 9, std.text.Char(' '))
+        std.text.push_pad_start(mut out, count_text(b.tokens.input_tokens), 8, std.text.Char(' '))
+        out.push(" tokens\n")
+    }
+    out.push("```\n$$${std.text.fmt_f64_fixed(total, 2)} in ${plural(days.to_u64(), "day")}")
+    with_tabs(if page.items.is_empty() { say("### Day by day\nNothing was spent in ${plural(days.to_u64(), "day")}.") } else { say(out) }, "daily")
+}
+
+priv fn date_of(c: Ctx, name: str) -> Option<str> fails { Refusal } {
+    let .Some(text) = c.get(name) else { return .None }
+    let _ = std.time.parse_date(text) catch { std.Malformed { .. } => fail refuse("Write dates as 2026-12-01.") }
+    .Some("${text}T00:00:00.000Z")
+}
+
+pub fn usage_commands(c: Ctx, name: str) -> Answer needs { capy.Api, Catalog, std.sys.Clock } fails { capy.Error, Refusal } {
+    match name {
+        "balance" => balance_answer()?,
+        "report" => report_answer(date_of(c, "from")?, date_of(c, "to")?)?,
+        "daily" => daily_answer(std.num.parse_i64(c.get("days") ?? "7") ?? 7)?,
+        _ => fail refuse("I don't know that command."),
+    }
+}
+
+pub fn models_answer() -> Answer needs { capy.Api } fails { capy.Error } {
+    let all = capy.list_models()?
+    let usual = if all.default is .Some(d) { d.model_id.clone() } else { "" }
+    let lines: Vec<str> = []
+    for m in all.items {
+        let mark = if m.id == usual { ", the default" } else { "" }
+        lines.push("${plain(m.name)}\n-# ${m.billing}$mark")
+    }
+    say("### Models\n${std.text.join(lines, "\n")}")
+}
+
+pub fn docks_answer() -> Answer needs { capy.Api } fails { capy.Error } {
+    let docks = capy.list_docks()?
+    if docks.is_empty() { return say("No docks.") }
+    say(std.text.join([("${plain(d.name)} (${if d.online { "online" } else { "offline" }}${if d.paused { ", paused" } else { "" }}${if d.default { ", the default" } else { "" }})") for d in docks], "\n"))
+}
+
+pub fn me_answer(c: Ctx) -> Answer needs { Store, Catalog } fails { capy.Error, Refusal } {
+    if c.pick("person", .People)? is .Some(id) {
+        Store.change(.Member { user: c.place.user.clone(), member: id.clone() })
+        return say("You're ${plain(name_of(.People, id))}. Threads you start here are yours in Capy.")
+    }
+    let .Some(member) = Store.read().members.lookup(c.place.user) else {
+        return say("I don't know who you are in Capy, so threads you start belong to the account behind this bot. Pick yourself with `/me person`.")
+    }
+    say("You're ${plain(name_of(.People, member))} in Capy.")
+}

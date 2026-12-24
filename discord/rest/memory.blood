@@ -1,0 +1,46 @@
+/// A Discord that answers from memory, for tests.
+namespace discord
+
+priv struct Script { sent: Vec<Request>, answers: Vec<(str, Result<str, RestError>)> }
+
+/// Looks inside `Rest.Memory`.
+pub shareable service RestScript {
+    fn sent() -> Vec<Request>
+    /// Answers requests whose `METHOD path` contains `part`. The latest match wins.
+    fn answer(part: str, reply: Result<str, RestError>)
+}
+
+priv const PLAIN: str = "{\"id\":\"900\",\"type\":0,\"channel_id\":\"800\",\"name\":\"\",\"author\":{\"id\":\"1\",\"username\":\"bot\",\"bot\":true}}"
+
+priv fn find_answer(s: Script, line: str) -> Result<str, RestError> {
+    let i = s.answers.len()
+    while i > 0 {
+        i -= 1
+        if line.contains(s.answers[i].0) { return s.answers[i].1.clone() }
+    }
+    .Ok(PLAIN)
+}
+
+priv fn play(state: std.sync.Mutex<Script>, req: Request) -> str fails { RestError } {
+    let line = "${req.method} ${req.path}"
+    let found = state.with { mut s =>
+        s.sent.push(req.clone())
+        find_answer(s, line)
+    }
+    found?
+}
+
+priv fn drop_script(move state: std.sync.Mutex<Script>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+pub layer Rest.Memory: Rest, RestScript {
+    let state: std.sync.Mutex<Script> = std.sync.Mutex.new(Script { sent: [], answers: [] })
+    defer drop_script(move state)
+
+    fn send(req: Request) -> str fails { RestError } {
+        play(state, req)?
+    }
+    fn sent() -> Vec<Request> { state.with { mut s => s.sent.clone() } }
+    fn answer(part: str, reply: Result<str, RestError>) {
+        state.with { mut s => s.answers.push((part.clone(), reply.clone())) }
+    }
+}

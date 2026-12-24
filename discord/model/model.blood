@@ -1,0 +1,75 @@
+/// What Discord sends. Only the fields a bot reads are here; the decoder skips the rest.
+namespace discord
+
+@derive(Eq, Show, std.Json)
+pub struct User {
+    id: str,
+    username: str,
+    global_name: Option<str> = .None,
+    bot: bool = false,
+}
+
+/// The name people see.
+pub fn User.name(u: User) -> str { (u.global_name ?? u.username).clone() }
+
+@derive(Eq, Show, std.Json)
+pub struct Member { user: Option<User> = .None, roles: Vec<str> = [] }
+
+@derive(Eq, Show, std.Json)
+pub struct Attachment {
+    id: str,
+    filename: str,
+    size: u64,
+    url: str,
+    content_type: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ThreadMetadata { archived: bool, locked: bool = false }
+
+/// The channel kinds a bot tells apart.
+pub const DM: u64 = 1
+pub const ANNOUNCEMENT_THREAD: u64 = 10
+pub const PUBLIC_THREAD: u64 = 11
+pub const PRIVATE_THREAD: u64 = 12
+
+@derive(Eq, Show, std.Json)
+pub struct Channel {
+    id: str,
+    @std.Json(rename: "type") kind: u64,
+    guild_id: Option<str> = .None,
+    parent_id: Option<str> = .None,
+    name: Option<str> = .None,
+    thread_metadata: Option<ThreadMetadata> = .None,
+}
+
+pub fn Channel.is_thread(c: Channel) -> bool { c.kind >= ANNOUNCEMENT_THREAD && c.kind <= PRIVATE_THREAD }
+
+/// The message a reply answers, without what that one answered in turn.
+@derive(Eq, Show, std.Json)
+pub struct Quoted { id: str, author: User, content: str = "" }
+
+pub const MESSAGE_DEFAULT: u64 = 0
+pub const MESSAGE_REPLY: u64 = 19
+
+@derive(Eq, Show, std.Json)
+pub struct Message {
+    id: str,
+    channel_id: str,
+    author: User,
+    guild_id: Option<str> = .None,
+    member: Option<Member> = .None,
+    content: str = "",
+    @std.Json(rename: "type") kind: u64 = 0,
+    mentions: Vec<User> = [],
+    attachments: Vec<Attachment> = [],
+    webhook_id: Option<str> = .None,
+    referenced_message: Option<Quoted> = .None,
+}
+
+pub fn Message.mentions_user(m: Message, id: str) -> bool { m.mentions.any { u => u.id == id } }
+
+/// A person typed this, as opposed to a bot, a webhook, or Discord itself ("x joined").
+pub fn Message.is_from_person(m: Message) -> bool {
+    !m.author.bot && m.webhook_id is .None && (m.kind == MESSAGE_DEFAULT || m.kind == MESSAGE_REPLY)
+}

@@ -1,0 +1,69 @@
+namespace bot
+
+priv fn entry(source: str, text: str, key: Option<str>) -> capy.Frame {
+    .Entry {
+        cursor: "E1",
+        message: capy.Message { id: "m", source: source.clone(), text: text.clone(), client_key: key.clone(), author_name: .Some("Lasse") },
+    }
+}
+
+test "tools and writing share one line, and the reply replaces it" {
+    let l = Live {}
+    assert l.on(.RunStarted) == [Effect.Show] && l.want == "-# Capy is thinking"
+    let _ = l.on(.Using { call: "a", text: "Running the test suite" })
+    assert l.want == "-# Running the test suite"
+    let _ = l.on(.Writing { call: "b", text: "Tests " })
+    assert l.want == "-# Running the test suite"
+    let _ = l.on(.Writing { call: "b", text: "pass now that the clock is faked, and the pull request is up." })
+    assert l.want == "Tests pass now that the clock is faked, and the pull request is up."
+    let _ = l.on(.Writing { call: "c", text: "Next, the second reply starts from nothing and does not join the first." })
+    assert l.want.starts_with("Next, ")
+    let effects = l.on(entry("assistant", "Tests pass. PR is up.", .None))
+    assert effects.len() == 2 && effects[0] is .Reply(_) && effects[1] == .Seen("E1")
+    assert l.on(.RunEnded) == [Effect.Clear]
+}
+
+test "what the bot sent itself is not echoed, what others wrote is" {
+    let l = Live { opening: true }
+    assert l.on(entry("user", "the opening prompt", .None)) == [Effect.Seen("E1")]
+    assert l.on(entry("user", "from discord", .Some("discord-55"))) == [Effect.Seen("E1")]
+    assert l.on(entry("user", "from the app", .Some("a-b-c")))
+        == [Effect.Echo { name: "Lasse", text: "from the app" }, Effect.Seen("E1")]
+}
+
+test "questions are passed on once" {
+    let link = Link { channel: "5", thread: "jam_1", owner: "7" }
+    let t = capy.Thread { id: "jam_1", status: "idle", ask: .Some(capy.Ask { key: "k", kind: "conversation", text: .Some("Merge it?") }) }
+    assert attention(link, t) == .Some(("k", "<@7> Capy needs an answer: Merge it?"))
+    assert attention(Link { asked: "k", ..link.clone() }, t) is .None
+    assert attention(link, capy.Thread { id: "jam_1", status: "idle" }) is .None
+    assert attention(link, capy.Thread { id: "jam_1", status: "failed" }) is .Some(_)
+}
+
+test "a run ends up as messages in the channel" {
+    provide { discord.Rest.Memory, capy.Api.Memory, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Test, Log.Quiet, Hub.Live } {
+        provide { Store.File("/bot.json", Memory {}) } {
+            tie("5", "jam_1", "7", .Some("E0"))
+            capy.ApiScript.answer("GET /threads/jam_1", .Ok("{\"id\":\"jam_1\",\"status\":\"idle\"}"))
+            capy.ApiScript.play([capy.Frame.RunStarted, entry("assistant", "Done.", .None), capy.Frame.RunEnded, capy.Frame.Done])
+            assert Hub.next() == .Some("5")
+            follow_channel("5")
+            let lines = [("${r.method} ${r.path}") for r in discord.RestScript.sent()]
+            assert lines == ["POST /channels/5/messages", "POST /channels/5/messages", "DELETE /channels/5/messages/900"]
+            assert discord.RestScript.sent()[1].body is .Json(json) && json.contains("\"content\":\"Done.\"")
+            assert Store.read().link("5") is .Some(l) && l.cursor == .Some("E1")
+            assert load_memory("/bot.json")?.links.len() == 1
+        }
+    }
+}
+
+test "a channel is followed by one follower, who goes again when woken" {
+    provide { Hub.Live } {
+        Hub.wake("5")
+        assert Hub.next() == .Some("5")
+        Hub.wake("5")
+        assert Hub.done("5") && !Hub.done("5") && !Hub.is_following("5")
+        Hub.stop()
+        assert Hub.next() is .None
+    }
+}

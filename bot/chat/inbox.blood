@@ -1,0 +1,296 @@
+/// Messages people write: mentions, DMs and replies in a linked channel.
+namespace bot
+
+/// The words that steer the bot instead of reaching the agent. They match Capy's Slack app.
+@derive(Copy, Eq, Show)
+pub enum Control { Stop, Mute, Unmute, Archive, Unarchive, Unlink, Status, Help }
+
+/// What to do with a message.
+@derive(Eq, Show)
+pub enum Intent {
+    Ignore,
+    /// Someone who may not use the bot spoke to it.
+    TurnAway,
+    Do(Control),
+    /// Start a thread with this text.
+    Start(str),
+    /// Pass this text on to the linked thread.
+    Tell(str),
+}
+
+pub fn strip_mention(text: str, bot: str) -> str { text.replace("<@$bot>", "").replace("<@!$bot>", "").trim() }
+
+priv fn control_word(text: str) -> Option<Control> {
+    let word = std.text.lower(text.trim())
+    match if word.starts_with("!") { word[1..].clone() } else { word } {
+        "stop" => .Some(.Stop),
+        "mute" => .Some(.Mute),
+        "unmute" => .Some(.Unmute),
+        "archive" => .Some(.Archive),
+        "unarchive" => .Some(.Unarchive),
+        "unlink" => .Some(.Unlink),
+        "status" => .Some(.Status),
+        "help" => .Some(.Help),
+        _ => .None,
+    }
+}
+
+priv fn is_aside(text: str) -> bool {
+    let word = std.text.lower(std.text.split_whitespace(text).get_cloned(0) ?? "")
+    word == "aside" || word == "!aside"
+}
+
+/// Reads a message. In a linked channel everything said is for Capy, unless it is an aside, the
+/// channel is muted, or it is addressed to someone else.
+pub fn read_intent(m: discord.Message, link: Option<Link>, bot: str, allowed: bool) -> Intent {
+    if !m.is_from_person() { return .Ignore }
+    let mentioned = m.mentions_user(bot)
+    let direct = m.guild_id is .None
+    let linked = link is .Some(_)
+    if !mentioned && !direct && !linked { return .Ignore }
+    if !allowed { return if mentioned || direct { .TurnAway } else { .Ignore } }
+    let text = strip_mention(m.content, bot)
+    if is_aside(text) { return .Ignore }
+    if control_word(text) is .Some(c) && (linked || c == .Help) { return .Do(c) }
+    if link is .Some(l) {
+        if !mentioned && !direct && (l.muted || !m.mentions.is_empty()) { return .Ignore }
+        if text.is_empty() && m.attachments.is_empty() { return .Ignore }
+        return .Tell(text)
+    }
+    if text.is_empty() && m.attachments.is_empty() && m.referenced_message is .None { return .Do(.Help) }
+    .Start(text)
+}
+
+pub const HELP: str = """
+    Mention me in a channel to start a Capy thread, or write to me in a DM. I answer in a thread of its own, and everything you say there goes to Capy.
+
+    **In a linked thread**
+    `stop` stops the current run
+    `mute` and `unmute` decide whether I listen without a mention
+    `aside ...` keeps a message between people
+    `status` shows what Capy is doing
+    `archive` and `unarchive` close and reopen the Capy thread
+    `unlink` ends the mirroring, and Capy keeps the thread
+
+    **Commands**
+    `/capy` opens a panel with everything in it
+    `/ask` starts a thread with a project, model or machine of your choice
+    `/thread`, `/captain`, `/issue`, `/board`, `/automation`, `/review`, `/project`, `/folder` and `/usage` cover the rest
+    `/new` starts over here, and `/me` says who you are in Capy
+    Right-click a message and pick Apps to ask Capy about it or file it as an issue
+    """
+
+/// A message as Capy should read it: what was said, what it answered, and links to its files.
+pub fn compose(m: discord.Message, text: str, with_files: bool) -> str {
+    let out = ""
+    if m.referenced_message is .Some(q) && !q.content.is_empty() {
+        out.push("In reply to ${q.author.name()}:\n")
+        for line in q.content.lines() { out.push("> $line\n") }
+        out.push("\n")
+    }
+    out.push(text)
+    if with_files && !m.attachments.is_empty() {
+        out.push("\n\nAttached files, downloadable for a day:\n")
+        for a in m.attachments { out.push("- ${a.filename}: ${a.url}\n") }
+    }
+    out.trim()
+}
+
+priv fn upload(url: str, data: [u8], media_type: str) needs { http.Client } fails { http.ClientError, Refusal } {
+    let request = http.ClientRequest.put(url).with_bytes_body(data.to_vec()).with_header("Content-Type", media_type) catch {
+        _ => fail refuse("its type is no valid header"),
+    }
+    let _ = http.Client.execute(request)?.filter_status_ok()?
+}
+
+/// Notes why a file stayed behind. False, for the caller's "done".
+priv fn could_not_carry(f: discord.Attachment, why: str) -> bool needs { Log } {
+    Log.note("attachment ${f.id}: $why")
+    false
+}
+
+/// Carries a message's files over to Capy. What cannot be carried is named in the text instead.
+priv fn carry(files: [discord.Attachment]) -> (Vec<capy.FileRef>, str)
+    needs { capy.Api, http.Client, Log }
+{
+    let carried: Vec<capy.FileRef> = []
+    let left = ""
+    for f in files {
+        let done = try {
+            if f.size > MAX_FETCH { fail refuse("too large") }
+            let data = download(f.url)?
+            let media_type = (f.content_type ?? "application/octet-stream").clone()
+            let targets = capy.declare_uploads([capy.Upload { name: f.filename.clone(), media_type: media_type.clone(), size_bytes: data.len() }])?
+            upload(targets[0].url, data, media_type)?
+            carried.push(capy.FileRef { file_id: targets[0].file_id.clone(), name: f.filename.clone() })
+            true
+        } catch {
+            Refusal { why } => could_not_carry(f, why),
+            capy.Error.BadReply(why) => could_not_carry(f, why),
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => could_not_carry(f, "the transfer failed"),
+            e => could_not_carry(f, e.describe()),
+        }
+        if !done { left.push("\n- ${f.filename}: ${f.url}") }
+    }
+    (carried, if left.is_empty() { "" } else { "\n\nAttached files, downloadable for a day:$left" })
+}
+
+/// Sends a message from a linked channel to its thread.
+pub fn tell(link: Link, m: discord.Message, text: str)
+    needs { capy.Api, http.Client, Hub, Log }
+    fails { capy.Error }
+{
+    let (files, left) = carry(m.attachments)
+    let body = "${compose(m, text, false)}$left"
+    let signed = if m.author.id == link.owner { body } else { "${m.author.name()}: $body" }
+    let _ = capy.send_message(link.thread, capy.NewMessage {
+        text: if signed.is_empty() { "See the attached files." } else { signed },
+        files,
+        delivery: .Some("steer"),
+        client_key: .Some("$OWN_KEY${m.id}"),
+    })?
+    Hub.wake(link.channel)
+}
+
+/// The conversation so far, for a thread that people had before Capy joined.
+priv fn earlier(channel: str, before: str) -> str needs { discord.Rest } {
+    let recent = discord.messages_before(channel, before, 20) ?? []
+    recent.reverse()
+    let out = ""
+    for m in recent { if !m.content.is_empty() { out.push("${m.author.name()}: ${discord.clip(m.content, 500)}\n") } }
+    if out.is_empty() { "" } else { "The conversation in this Discord thread so far:\n$out\n" }
+}
+
+/// Where the message was written, with the channel's kind looked up when the event leaves it out.
+priv fn place_of(m: discord.Message) -> Place needs { discord.Rest, Log } {
+    let place = Place { user: m.author.id.clone(), name: m.author.name(), channel: m.channel_id.clone(), kind: 0 }
+    if m.guild_id is .None { return Place { kind: discord.DM, ..place } }
+    let c = discord.get_channel(m.channel_id) catch {
+        e => {
+            Log.note("channel ${m.channel_id}: ${e.describe()}")
+            return place
+        }
+    }
+    Place { kind: c.kind, parent: c.parent_id, ..place }
+}
+
+/// Starts a Capy thread from a message. In a channel it gets a Discord thread of its own; in a DM
+/// or an existing Discord thread it stays where it is.
+pub fn start_from(m: discord.Message, text: str, project: Option<str>)
+    needs { discord.Rest, capy.Api, Store, Catalog, DefaultProject, Hub, Log }
+    fails { capy.Error, discord.RestError, Refusal }
+{
+    let place = place_of(m)
+    let chosen: Option<str> = if project is .Some(p) { .Some(p.clone()) } else { usual_project(place)? }
+    let .Some(home) = chosen else {
+        ask_for_project(m)?
+        return
+    }
+    let context = if place.is_thread() { earlier(place.channel, m.id) } else { "" }
+    let asked = compose(m, text, true)
+    let t = open_thread(place, Opening {
+        prompt: "$context${if asked.is_empty() { "Take a look at the conversation above." } else { asked }}",
+        request: "$OWN_KEY${m.id}",
+        project: .Some(home.clone()),
+    })?
+    let channel = if place.is_thread() || place.is_dm() { place.channel.clone() } else {
+        discord.start_thread(m.channel_id, m.id, if text.is_empty() { t.name() } else { text })?.id
+    }
+    tie(channel, t.id, m.author.id, .None)
+}
+
+/// Asks which project to use, once, when nothing says so. The answer becomes the person's usual one.
+priv fn ask_for_project(m: discord.Message) needs { discord.Rest, Catalog } fails { capy.Error, discord.RestError } {
+    let options = [discord.SelectOption { label: c.name.clone(), value: c.value.clone() } for c in Catalog.list(.Projects)?]
+    let menu = discord.select("start:${m.id}", "Pick a project", move options)
+    let _ = discord.create_message(m.channel_id, discord.NewMessage {
+        message_reference: .Some(discord.ReplyTo { message_id: m.id.clone() }),
+        ..discord.layout_message([discord.text_block("Which project is this for? I'll remember it for you."), discord.row([menu])])
+    })?
+}
+
+pub fn status_line(t: capy.Thread) -> str {
+    let what = match t.status {
+        "working" => "Capy is working",
+        "waiting" => "Capy is waiting and picks this up by itself",
+        "idle" => "Capy is done and waits for you",
+        "failed" => "Capy hit an error and stopped",
+        "archived" => "This thread is archived",
+        _ => t.status.clone(),
+    }
+    if t.last_activity_at is .Some(at) { "$what, last active ${ago(at)}." } else { "$what." }
+}
+
+/// Carries out a control word and says what happened.
+pub fn control(c: Control, link: Link) -> str
+    needs { capy.Api, Store, Hub }
+    fails { capy.Error }
+{
+    match c {
+        .Help => HELP.trim(),
+        .Status => status_line(capy.get_thread(link.thread)?),
+        .Stop => {
+            capy.interrupt(link.thread)?
+            "Stopped. Send a message to go on."
+        }
+        .Mute => {
+            Store.change(.Mute { channel: link.channel.clone(), muted: true })
+            "Muted. I'll only listen when I'm mentioned."
+        }
+        .Unmute => {
+            Store.change(.Mute { channel: link.channel.clone(), muted: false })
+            "Listening again."
+        }
+        .Archive => {
+            let _ = capy.act_on_thread(link.thread, .Archive)?
+            "Archived. Say `unarchive` to reopen it."
+        }
+        .Unarchive => {
+            let _ = capy.act_on_thread(link.thread, .Unarchive)?
+            Hub.wake(link.channel)
+            "Open again."
+        }
+        .Unlink => {
+            Store.change(.Remove { channel: link.channel.clone() })
+            "Unlinked. The Capy thread carries on without this channel."
+        }
+    }
+}
+
+priv fn answer_message(m: discord.Message, text: str) needs { discord.Rest, Log } {
+    let sent = try discord.create_message(m.channel_id, discord.NewMessage {
+        message_reference: .Some(discord.ReplyTo { message_id: m.id.clone() }),
+        ..discord.text_message(text)
+    })
+    if sent is .Err(e) { Log.note("answer in ${m.channel_id}: ${e.describe()}") }
+}
+
+/// Handles one message from the gateway.
+pub fn on_message(m: discord.Message, bot: str, guests: Guests)
+    needs { discord.Rest, capy.Api, http.Client, Store, Catalog, DefaultProject, Hub, Log }
+{
+    let link = Store.read().link(m.channel_id)
+    let roles: Vec<str> = if m.member is .Some(who) { who.roles.clone() } else { [] }
+    let intent = read_intent(m, link, bot, guests.allow(m.author.id, roles))
+    try {
+        match intent {
+            .Ignore => (),
+            .TurnAway => answer_message(m, "You're not on this bot's list. Ask whoever runs it to add you."),
+            .Do(c) => {
+                let there = (link ?? Link { channel: m.channel_id.clone(), thread: "", owner: "" }).clone()
+                answer_message(m, control(c, there)?)
+            }
+            .Start(text) => {
+                discord.show_typing(m.channel_id) catch { e => Log.note("typing in ${m.channel_id}: ${e.describe()}") }
+                start_from(m, text, .None)?
+            }
+            .Tell(text) => if link is .Some(l) { tell(l, m, text)? },
+        }
+    } catch {
+        discord.RestError.Refused { status, code, message } => Log.note("message ${m.id}: $status $code $message"),
+        discord.RestError.Network(why) => Log.note("message ${m.id}: $why"),
+        discord.RestError.BadReply(why) => Log.note("message ${m.id}: $why"),
+        Refusal { why } => answer_message(m, why),
+        e => answer_message(m, e.describe()),
+    }
+}

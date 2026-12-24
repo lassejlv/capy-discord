@@ -1,0 +1,25 @@
+namespace discord
+
+test "routes are counted per channel, not per message" {
+    let one = route_key("PATCH", "/channels/123456789012345678/messages/223456789012345678")
+    let two = route_key("PATCH", "/channels/123456789012345678/messages/323456789012345678?x=1")
+    assert one == two && one == "PATCH/channels/123456789012345678/messages/:id"
+    assert route_key("POST", "/channels/9/messages") == "POST/channels/9/messages"
+}
+
+test "a full route waits, an unknown one does not" {
+    let l = Limits.new()
+    assert l.take("a", 1000) == 0
+    l.note("a", 1, 500, 1000)
+    assert l.take("a", 1000) == 0
+    assert l.take("a", 1100) == 400
+    assert l.take("b", 1100) == 0
+    assert l.take("a", 1500) == 0
+}
+
+test "a global limit stops every route" {
+    let l = Limits.new()
+    l.stop_all(2000, 100)
+    assert l.take("a", 600) == 1500 && l.take("a", 2100) == 0
+    assert seconds_to_ms("1.5") == 1501 && seconds_to_ms("0") == 0
+}

@@ -1,0 +1,64 @@
+/// The HTTP upgrade that opens a WebSocket, as text in and text out.
+namespace discord.ws
+
+priv const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const MAX_HEAD: u64 = 16 * 1024
+
+/// Where to connect. `path` includes the query.
+@derive(Eq, Show)
+pub struct Address { secure: bool, host: str, port: u16, path: str }
+
+@derive(Eq, Show)
+pub enum HandshakeError { BadUrl(str), BadReply(str), Refused(u16), WrongKey }
+
+/// Reads `wss://host[:port][/path][?query]`. `ws://` is for a local test server.
+pub fn Address.parse(url: str) -> Address fails { HandshakeError } {
+    let secure = url.starts_with("wss://")
+    if !secure && !url.starts_with("ws://") { fail .BadUrl(url.clone()) }
+    let scheme: u64 = if secure { 6 } else { 5 }
+    let rest: view str = url[scheme..]
+    let cut = rest.find("/") ?? (rest.find("?") ?? rest.len())
+    let authority: view str = rest[..cut]
+    let tail: view str = rest[cut..]
+    let colon = authority.find(":") ?? authority.len()
+    let port = if colon == authority.len() {
+        if secure { 443u64 } else { 80 }
+    } else {
+        std.num.parse_u64(authority[colon + 1..]) ?? 0
+    }
+    if colon == 0 || port == 0 || port > 65535 { fail .BadUrl(url.clone()) }
+    let path = if tail.starts_with("/") { tail.to_owned() } else { "/$tail" }
+    Address { secure, host: authority[..colon].clone(), port: port.to_u16(), path }
+}
+
+pub fn accept_key(key: str) -> str {
+    std.enc.base64_str(std.crypto.sha1("$key$GUID"), .Standard)
+}
+
+pub fn upgrade_request(a: Address, key: str) -> str {
+    let default_port: u16 = if a.secure { 443 } else { 80 }
+    let host = if a.port == default_port { a.host.clone() } else { "${a.host}:${a.port}" }
+    "GET ${a.path} HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+}
+
+/// Checks the server's answer to `upgrade_request` and says how many bytes of `rx` it took, or
+/// `.None` while the head is still arriving. What follows belongs to the first frame.
+pub fn check_reply(rx: [u8], key: str) -> Option<u64> fails { HandshakeError } {
+    let text = std.text.from_utf8_lossy(rx[..std.num.min(rx.len, MAX_HEAD)])
+    let end = text.find("\r\n\r\n") catch {
+        std.NotFound {} => if rx.len >= MAX_HEAD { fail .BadReply("the reply head is too long") } else { return .None }
+    }
+    let lines = text[..end].clone().split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() < 2 || !words[0].starts_with("HTTP/1.1") { fail .BadReply(lines[0].clone()) }
+    let status = std.num.parse_u64(words[1]) ?? 0
+    if status != 101 { fail .Refused(status.to_u16()) }
+    for line in lines {
+        let pair = std.text.split_once(line, ":") catch { std.NotFound {} => continue }
+        if std.text.eq_ignore_ascii_case(pair.before, "sec-websocket-accept") {
+            if pair.after.trim() != accept_key(key) { fail .WrongKey }
+            return .Some(end + 4)
+        }
+    }
+    fail .WrongKey
+}

@@ -1,0 +1,34 @@
+/// Suggestions while an option is typed.
+namespace bot
+
+/// Which list an option picks from.
+priv fn kind_of(option: str) -> Option<Kind> {
+    match option {
+        "thread" => .Some(.Threads { project: "" }),
+        "project" => .Some(.Projects),
+        "model" => .Some(.Models),
+        "captain" => .Some(.Captains),
+        "dock" => .Some(.Docks),
+        "person" => .Some(.People),
+        "state" | "move-to" => .Some(.States),
+        "label" => .Some(.Labels),
+        "automation" => .Some(.Automations),
+        "rule" => .Some(.Rules),
+        "filter" => .Some(.Filters),
+        "ignored" => .Some(.IgnoredPaths),
+        "folder" => .Some(.Folders),
+        _ => .None,
+    }
+}
+
+priv fn issues_like(typed: str) -> Vec<discord.Choice> needs { capy.Api } fails { capy.Error } {
+    let search: Option<str> = if typed.trim().is_empty() { .None } else { .Some(typed.trim()) }
+    let found = capy.list_issues(capy.IssueFilter { search, status: "all", limit: 25 })?
+    [discord.Choice { name: discord.clip("${i.code} ${i.title}", 100), value: i.code.clone() } for i in found.items]
+}
+
+pub fn suggestions(option: str, typed: str) -> Vec<discord.Choice> needs { capy.Api, Catalog } fails { capy.Error } {
+    if option == "issue" || option == "other" { return issues_like(typed)? }
+    let .Some(kind) = kind_of(option) else { return [] }
+    matching(Catalog.list(kind)?, typed)
+}

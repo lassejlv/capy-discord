@@ -1,0 +1,195 @@
+/// Every interaction comes in here: commands, suggestions, buttons, menus and modals.
+namespace bot
+
+/// Commands kept for later: the options behind an open form, and the filters behind a list that
+/// is being paged through.
+pub shareable service Drafts {
+    fn keep(id: str, call: discord.Call)
+    fn get(id: str) -> Option<discord.Call>
+}
+
+priv fn drop_drafts(move kept: std.sync.Mutex<std.OrderedMap<str, discord.Call>>) { let _ = std.sync.Mutex.into_inner(move kept) }
+
+pub layer Drafts.Live: Drafts {
+    let kept: std.sync.Mutex<std.OrderedMap<str, discord.Call>> = std.sync.Mutex.new(std.OrderedMap.new())
+    defer drop_drafts(move kept)
+
+    fn keep(id: str, call: discord.Call) {
+        kept.with { mut k =>
+            if k.len() >= 200 { k = std.OrderedMap.new() }
+            k.insert(id.clone(), call.clone())
+        }
+    }
+    fn get(id: str) -> Option<discord.Call> { kept.with { mut k => k.get_cloned(id) } }
+}
+
+priv fn place_in(i: discord.Interaction) -> Place {
+    let who = i.by() ?? discord.User { id: "", username: "" }
+    let place = Place { user: who.id.clone(), name: who.name(), channel: (i.channel_id ?? "").clone(), kind: 0, guild: i.guild_id.clone() }
+    if i.channel is .Some(c) { return Place { kind: c.kind, parent: c.parent_id.clone(), ..place } }
+    if i.guild_id is .None { Place { kind: discord.DM, ..place } } else { place }
+}
+
+/// Runs a command by its path, such as `issue create`.
+priv fn run_command(c: Ctx) -> Answer
+    needs { capy.Api, discord.Rest, Store, Catalog, DefaultProject, Hub, Drafts, std.sys.Clock }
+    fails { capy.Error, discord.RestError, Refusal }
+{
+    let words = c.call.path.split(" ")
+    let name = if words.len() > 1 { words[1].clone() } else { "" }
+    match words[0] {
+        "capy" => home(c.place)?,
+        "ask" => begin(c.place, opening_of(c, c.need("prompt")?)?)?.answer,
+        "thread" => thread_commands(c, name)?,
+        "captain" => captain_commands(c, name)?,
+        "issue" => issue_commands(c, name)?,
+        "board" => board_commands(c, name)?,
+        "automation" => automation_commands(c, name)?,
+        "review" => review_commands(c, name)?,
+        "project" => project_commands(c, name)?,
+        "folder" => folder_commands(c, name)?,
+        "usage" => usage_commands(c, name)?,
+        "models" => models_answer()?,
+        "docks" => docks_answer()?,
+        "me" => me_answer(c)?,
+        "new" => {
+            Store.change(.Remove { channel: c.place.channel.clone() })
+            say(if c.place.is_dm() { "Your next message starts a new thread." } else { "Mention me here to start a new thread." })
+        }
+        _ => say(HELP),
+    }
+}
+
+/// Splits `verb:rest`.
+priv fn read_id(id: str) -> (str, str) {
+    let pair = std.text.split_once(id, ":") catch { std.NotFound {} => return (id.clone(), "") }
+    (pair.before.clone(), pair.after.clone())
+}
+
+/// Puts an answer into the reply that was promised, or into the panel it came from.
+priv fn deliver(i: discord.Interaction, a: Answer) needs { discord.Rest } fails { discord.RestError } {
+    let (made, files) = layout(a)
+    let m = discord.layout_message(move made)
+    let _ = if files.is_empty() { discord.edit_reply(i, m)? } else { discord.edit_reply_with_files(i, m, move files)? }
+}
+
+/// What an interaction asks for, once it is known to be allowed.
+priv enum Job {
+    Command(Ctx),
+    Form { verb: str, rest: str },
+    Button { verb: str, rest: str },
+}
+
+priv fn run_job(i: discord.Interaction, job: Job) -> Answer
+    needs { capy.Api, discord.Rest, Store, Catalog, DefaultProject, Hub, Drafts, Log, std.sys.Clock }
+    fails { capy.Error, discord.RestError, Refusal }
+{
+    match job {
+        .Command(c) => run_command(c)?,
+        .Form { verb, rest } => run_form(i, place_in(i), verb, rest)?,
+        .Button { verb, rest } => run_button(i, place_in(i), verb, rest)?,
+    }
+}
+
+/// Runs the job. Every way it can fail becomes words for the person.
+priv fn answer_to(i: discord.Interaction, job: Job) -> Answer
+    needs { capy.Api, discord.Rest, Store, Catalog, DefaultProject, Hub, Drafts, Log, std.sys.Clock }
+{
+    run_job(i, job) catch {
+        Refusal { why } => say(why),
+        discord.RestError.Refused { status, code, message } => say(trouble(.Refused { status, code, message })),
+        discord.RestError.Network(why) => say(trouble(.Network(why))),
+        discord.RestError.BadReply(why) => say(trouble(.BadReply(why))),
+        e => say(e.describe()),
+    }
+}
+
+/// What went wrong on Discord's side, with the usual cause where there is one.
+priv fn trouble(e: discord.RestError) -> str {
+    match e {
+        .Refused { code, .. } if code == 50001 || code == 50013 =>
+            "Discord won't let me do that here. I need to see the channel, send messages, and create and manage threads.",
+        _ => e.describe(),
+    }
+}
+
+priv fn suggest(i: discord.Interaction) needs { discord.Rest, capy.Api, Catalog, Log } fails { discord.RestError } {
+    let call = i.call()
+    let .Some(o) = call.focused() else { return }
+    let found = suggestions(o.name, o.text()) catch {
+        e => {
+            Log.note("suggest ${o.name}: ${e.describe()}")
+            []
+        }
+    }
+    discord.suggest(i, move found)?
+}
+
+/// Opens the form that belongs to a command or a button. False when there is none, and it should
+/// act at once.
+priv fn open_form(i: discord.Interaction, place: Place, verb: str, rest: str) -> bool
+    needs { discord.Rest, Drafts, Catalog, Store, DefaultProject, capy.Api }
+    fails { discord.RestError }
+{
+    let form = try { if i.kind == discord.COMMAND { command_form(i, place, i.call())? } else { form_for(i, place, verb, rest)? } } catch {
+        Refusal { why } => {
+            discord.reply(i, private_text(why))?
+            return true
+        }
+        e => {
+            discord.reply(i, private_text(e.describe()))?
+            return true
+        }
+    }
+    let .Some(m) = form else { return false }
+    discord.show_modal(i, m)?
+    true
+}
+
+priv fn private_text(text: str) -> discord.NewMessage {
+    discord.NewMessage { flags: discord.EPHEMERAL | discord.NO_EMBEDS, ..discord.text_message(text) }
+}
+
+priv fn handle(i: discord.Interaction, guests: Guests)
+    needs { discord.Rest, capy.Api, Store, Catalog, DefaultProject, Hub, Drafts, Log, std.sys.Clock }
+    fails { discord.RestError }
+{
+    let place = place_in(i)
+    let allowed = guests.allow(place.user, i.roles())
+    if i.kind == discord.AUTOCOMPLETE {
+        if allowed { suggest(i)? } else { discord.suggest(i, [])? }
+        return
+    }
+    if !allowed {
+        discord.reply(i, private_text("You're not on this bot's list. Ask whoever runs it to add you."))?
+        return
+    }
+    let (verb, rest) = read_id(if i.data is .Some(d) { d.custom_id } else { "" })
+    match i.kind {
+        discord.COMMAND => {
+            if open_form(i, place, "", "")? { return }
+            discord.defer_reply(i, true)?
+            deliver(i, answer_to(i, .Command(Ctx { call: i.call(), place, id: i.id.clone() })))?
+        }
+        discord.COMPONENT => {
+            if open_form(i, place, verb, rest)? { return }
+            // Every panel is the person's own, so it changes in place. The live line belongs to the
+            // channel and is taken away by whoever follows the run.
+            discord.defer_update(i)?
+            let a = answer_to(i, .Button { verb: verb.clone(), rest })
+            if verb != "halt" { deliver(i, a)? }
+        }
+        discord.MODAL_SUBMIT => {
+            if i.message is .Some(_) { discord.defer_update(i)? } else { discord.defer_reply(i, true)? }
+            deliver(i, answer_to(i, .Form { verb, rest }))?
+        }
+        _ => (),
+    }
+}
+
+/// Handles one interaction from the gateway.
+pub fn on_interaction(i: discord.Interaction, guests: Guests)
+    needs { discord.Rest, capy.Api, Store, Catalog, DefaultProject, Hub, Drafts, Log, std.sys.Clock }
+{
+    handle(i, guests) catch { e => Log.note("interaction ${i.id}: ${e.describe()}") }
+}

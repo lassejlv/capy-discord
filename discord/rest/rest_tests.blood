@@ -1,0 +1,44 @@
+namespace discord
+
+test "a message never pings anyone it was not told to" {
+    let json = std.json.encode(text_message("hi @everyone"))
+    assert json == "{\"content\":\"hi @everyone\",\"components\":[],\"flags\":4,\"allowed_mentions\":{\"parse\":[],\"users\":[],\"replied_user\":false}}"
+}
+
+test "components leave out what does not apply" {
+    assert std.json.encode(row([button(.Danger, "Stop", "stop:1")]))
+        == "{\"type\":1,\"components\":[{\"type\":2,\"style\":4,\"label\":\"Stop\",\"custom_id\":\"stop:1\"}]}"
+    let row_text = std.json.encode(section("Hi", button(.Secondary, "Open", "o")))
+    assert row_text == "{\"type\":9,\"accessory\":{\"type\":2,\"style\":2,\"label\":\"Open\",\"custom_id\":\"o\"},\"components\":[{\"type\":10,\"content\":\"Hi\"}]}"
+    assert weigh([container([section("Hi", button(.Secondary, "Open", "o")), divider()])]) == 5
+}
+
+test "commands describe their options" {
+    let c = slash("ask", "Start a thread", [option(.Text, "prompt", "What to do").needed(), option(.Text, "project", "Where").suggested()])
+    assert std.json.encode(c)
+        == "{\"type\":1,\"name\":\"ask\",\"description\":\"Start a thread\",\"options\":[{\"type\":3,\"name\":\"prompt\",\"description\":\"What to do\",\"required\":true},{\"type\":3,\"name\":\"project\",\"description\":\"Where\",\"autocomplete\":true}]}"
+}
+
+test "clipping counts characters and keeps them whole" {
+    assert clip("h\u{e9}j", 3) == "h\u{e9}j"
+    assert clip("h\u{e9}j\u{e9}", 3) == "h\u{e9}\u{2026}"
+    assert thread_name("  two\n lines ") == "two lines" && thread_name(" ") == "Capy"
+}
+
+test "an upload carries the message and the file" {
+    let body = std.text.from_utf8_lossy(multipart("{}", [File { name: "a\"b.txt", content_type: "text/plain", data: [104, 105] }]))
+    assert body.contains("name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{}\r\n")
+    assert body.contains("name=\"files[0]\"; filename=\"a'b.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n")
+    assert body.ends_with("--\r\n")
+}
+
+test "a limited call waits and tries again, a refused one explains" {
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide { Rest.Live("https://discord.test", "token") } {
+            http.ClientStubCtrl.on_get("/channels/5", 403, "{\"message\":\"Missing Access\",\"code\":50001}")
+            assert (try get_channel("5")) == .Err(.Refused { status: 403, code: 50001, message: "Missing Access" })
+            http.ClientStubCtrl.on_get("/channels/6", 200, "{\"id\":\"6\",\"type\":11,\"name\":\"t\"}")
+            assert get_channel("6")?.is_thread()
+        }
+    }
+}

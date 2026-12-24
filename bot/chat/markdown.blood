@@ -1,0 +1,164 @@
+/// Turns what an agent writes into what Discord can show: tables become aligned code, links that
+/// lead nowhere outside Capy become their label, and long text is cut between lines.
+namespace bot
+
+/// Room left for the fences a cut inside code adds.
+priv const CHUNK: u64 = 1900
+
+pub fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn is_fence(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
+/// `[label](target)` starting at `at`, as its label, target and end.
+priv struct Found { label: str, target: str, end: u64 }
+
+priv fn link_at(line: str, at: u64) -> Option<Found> {
+    let middle = line.find_from("](", at) catch { std.NotFound {} => return .None }
+    if line[at + 1..middle].contains("[") { return .None }
+    let end = line.find_from(")", middle) catch { std.NotFound {} => return .None }
+    .Some(Found { label: line[at + 1..middle].clone(), target: line[middle + 2..end].clone(), end: end + 1 })
+}
+
+priv fn opens(target: str) -> bool {
+    target.starts_with("https://") || target.starts_with("http://") || target.starts_with("<http")
+}
+
+/// Keeps links Discord can open and reduces the rest, such as `[main.rs:4](src/main.rs:4)`, to
+/// their label. Inline code is left alone.
+priv fn plain_links(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let code = false
+    while at < line.len() {
+        let b = line.byte(at)
+        if b == '`' { code = !code }
+        if b == '[' && !code {
+            if link_at(line, at) is .Some(l) && !opens(l.target) {
+                // An image that lives in Capy arrives as an attachment as well.
+                if out.ends_with("!") { out = out[..out.len() - 1].clone() }
+                out.push(l.label)
+                at = l.end
+                continue
+            }
+        }
+        let end = at + std.text.scalar_len(b)
+        out.push(line[at..end])
+        at = end
+    }
+    out
+}
+
+priv fn cells(line: str) -> Vec<str> {
+    [plain_links(cell.trim()).replace("**", "").replace("`", "") for cell in line.trim().trim_matches("|").split("|")]
+}
+
+priv fn is_rule(row: [str]) -> bool {
+    row.all({ cell => !cell.is_empty() && cell.trim_matches("-:").is_empty() })
+}
+
+priv fn table(lines: [str]) -> str {
+    let rows: Vec<Vec<str>> = []
+    for line in lines {
+        let row = cells(line)
+        if !is_rule(row) { rows.push(row) }
+    }
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            let w = char_count(row[i])
+            if i == widths.len() { widths.push(w) } else if w > widths[i] { widths[i] = w }
+        }
+    }
+    let out = "```\n"
+    for row in rows {
+        let text = ""
+        for i in 0..row.len() {
+            text.push(row[i])
+            if i + 1 < row.len() { text.push(" ".repeat(widths[i] - char_count(row[i]) + 2)) }
+        }
+        out.push(text.trim_end())
+        out.push("\n")
+    }
+    out.push("```")
+    out
+}
+
+pub fn to_discord(markdown: str) -> str {
+    let out: Vec<str> = []
+    let pending: Vec<str> = []
+    let code = false
+    for line in markdown.lines() {
+        let is_row = !code && line.trim().starts_with("|")
+        if is_row {
+            pending.push(line.clone())
+            continue
+        }
+        if !pending.is_empty() {
+            out.push(if pending.len() > 1 { table(pending) } else { pending[0].clone() })
+            pending.clear()
+        }
+        if is_fence(line) { code = !code }
+        out.push(if code || is_fence(line) { line.clone() } else { plain_links(line) })
+    }
+    if !pending.is_empty() { out.push(if pending.len() > 1 { table(pending) } else { pending[0].clone() }) }
+    std.text.join(out, "\n")
+}
+
+/// Where to cut a line that is too long by itself: after the last space that fits.
+priv fn cut(line: str, max: u64) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    let space: u64 = 0
+    for c in line.chars() {
+        if n == max { return if space > 0 { space } else { at } }
+        at += std.text.from_scalar(c).len()
+        n += 1
+        if c == ' ' { space = at }
+    }
+    line.len()
+}
+
+/// Cuts text into messages of at most 2000 characters. Code that is cut is closed and opened again.
+pub fn split_message(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let size: u64 = 0
+    let fence: Option<str> = .None
+    let lines = text.lines()
+    lines.reverse()
+    while !lines.is_empty() {
+        let line = lines.pop() ?? ""
+        let length = char_count(line)
+        if size + length + 1 > CHUNK {
+            if size == 0 || length > CHUNK {
+                let at = cut(line, if size + 200 < CHUNK { CHUNK - size - 1 } else { 0 })
+                if at > 0 && at < line.len() {
+                    let rest = line[at..].clone()
+                    lines.push(rest)
+                    line = line[..at].clone()
+                    length = char_count(line)
+                }
+            }
+        }
+        if size + length + 1 > CHUNK && size > 0 {
+            if fence is .Some(_) { now.push("```") }
+            out.push(now.trim_end())
+            now = ""
+            if fence is .Some(head) { now.push("$head\n") }
+            size = char_count(now)
+        }
+        now.push(line)
+        now.push("\n")
+        size += length + 1
+        if is_fence(line) { fence = if fence is .Some(_) { .None } else { .Some(line.trim()) } }
+    }
+    if !now.trim().is_empty() { out.push(now.trim_end()) }
+    out
+}

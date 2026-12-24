@@ -1,0 +1,9 @@
+/// A client for the Capy API (https://docs.capy.ai/api-reference/overview).
+Package {
+    name: "capy"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

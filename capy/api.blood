@@ -1,0 +1,201 @@
+/// One service that sends a request to Capy and reads what comes back. The files beside this one
+/// name the calls, one file per resource.
+namespace capy
+
+pub const API: str = "https://api.capy.ai/api/v1"
+
+/// Capy tags its errors; these are the ones worth telling apart.
+@derive(Eq, Show)
+pub enum Error {
+    Unauthorized,
+    Forbidden { required: str },
+    NotFound { what: str },
+    Invalid(str),
+    /// Understood and declined, such as a crew change that needs confirming.
+    Refused { tag: str, why: str, confirmable: bool },
+    RateLimited { seconds: u64 },
+    Network(str),
+    BadReply(str),
+}
+
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Unauthorized => "Capy doesn't accept the API key. It may have been revoked.",
+        .Forbidden { required } => match required {
+            "org_admin" => "That needs an organization admin.",
+            "admin_key" => "That needs an API key with the admin role.",
+            "repo_write" => "That needs write access to the repository.",
+            "project_access" => "The API key can't reach that project.",
+            _ => "The API key isn't allowed to do that.",
+        },
+        .NotFound { what } => "Capy can't find that $what.",
+        .Invalid(why) => why.clone(),
+        .Refused { why, .. } => why.clone(),
+        .RateLimited { seconds } => "Capy is rate limiting this key. Try again in $seconds seconds.",
+        .Network(why) => "Capy could not be reached: $why",
+        .BadReply(why) => "Capy's answer could not be read: $why",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Request { method: str, path: str, body: str = "" }
+
+pub shareable service Api {
+    /// The body of a successful reply.
+    fn send(req: Request) -> str fails { Error }
+    /// Reads a server-sent event stream until it ends or `on_frame` answers false.
+    fn stream(path: str, after: Option<str>, on_frame: |Frame| -> bool) fails { Error }
+}
+
+@derive(std.Json)
+priv struct Problem {
+    @std.Json(rename: "_tag") tag: str = "",
+    message: str = "",
+    reason: str = "",
+    required: str = "",
+    feature: str = "",
+    @std.Json(rename: "retryAfterSeconds") retry_after: f64 = 1.0,
+    confirmable: bool = false,
+}
+
+/// "capy/ReviewRoundNotFound" as "review round".
+priv fn missing(tag: str) -> str {
+    let name = tag.replace("capy/", "").replace("NotFound", "")
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_upper(b) && i > 0 { out.push(" ") }
+        if b < 128 { out.push_byte(std.text.ascii_lower(b)) }
+    }
+    out
+}
+
+pub fn read_error(status: u64, body: str) -> Error {
+    let p = std.json.decode<Problem>(body) catch {
+        std.json.Bad { .. } => return .BadReply("status $status without an explanation")
+    }
+    if p.tag.ends_with("NotFound") { return .NotFound { what: missing(p.tag) } }
+    match p.tag {
+        "capy/Unauthorized" => .Unauthorized,
+        "capy/Forbidden" => .Forbidden { required: p.required },
+        "capy/InvalidRequest" => .Invalid(p.message),
+        "capy/RateLimited" => .RateLimited { seconds: std.num.max(p.retry_after, 1.0).to_u64() },
+        "capy/PaidFeatureUnavailable" => .Refused { tag: p.tag, why: "This plan doesn't include ${p.feature}.", confirmable: false },
+        "capy/DocksDisabled" => .Refused { tag: p.tag, why: "Docks are turned off for this organization.", confirmable: false },
+        "capy/StreamUnavailable" | "capy/UsageUnavailable" | "capy/BillingAuthorityUnavailable" =>
+            .Refused { tag: p.tag, why: "Capy can't answer that right now. Try again in a moment.", confirmable: false },
+        "" => .BadReply("status $status"),
+        _ => {
+            let why = if !p.message.is_empty() { p.message.clone() } else if !p.reason.is_empty() { p.reason.replace("_", " ") } else { p.tag.replace("capy/", "") }
+            .Refused { tag: p.tag, why, confirmable: p.confirmable }
+        }
+    }
+}
+
+priv const TRIES: u64 = 4
+
+priv fn method_of(name: str) -> http.Method {
+    match name {
+        "POST" => .Post,
+        "PUT" => .Put,
+        "PATCH" => .Patch,
+        "DELETE" => .Delete,
+        _ => .Get,
+    }
+}
+
+priv fn authorized(method: str, base: str, path: str, key: str) -> http.ClientRequest fails { Error } {
+    let r = http.ClientRequest.new(method_of(method), "$base$path")
+    r.with_bearer(key) catch { _ => fail .Invalid("The API key holds characters no header may carry.") }
+}
+
+/// Sends once. Every write Capy could repeat carries its own request id, so a retry after a rate
+/// limit is safe; a write that may have landed is not repeated.
+priv fn exchange(base: str, key: str, req: Request) -> str
+    needs { http.Client, std.sys.Clock }
+    fails { Error }
+{
+    for attempt in 0..TRIES {
+        let wire = authorized(req.method, base, req.path, key)?
+        let ready = if req.body.is_empty() { wire } else { wire.with_json_body(req.body) }
+        let reply = http.Client.execute(ready) catch {
+            e => {
+                if req.method == "POST" || attempt > 0 { fail .Network(e.describe()) }
+                continue
+            }
+        }
+        let text = std.text.from_utf8_lossy(reply.body)
+        if reply.status < 300 { return text }
+        let error = read_error(reply.status.to_u64(), text)
+        if attempt + 1 == TRIES { fail error }
+        if error is .RateLimited { seconds } && seconds <= 20 {
+            std.sys.Clock.sleep(std.time.seconds(seconds.to_i64()))
+            continue
+        }
+        if reply.status >= 500 && req.method == "GET" {
+            std.sys.Clock.sleep(std.time.millis(400 << attempt.to_i64()))
+            continue
+        }
+        fail error
+    }
+    fail .RateLimited { seconds: 1 }
+}
+
+pub layer Api.Live(move base: str, move key: str): Api needs { http.Client, std.sys.Clock } {
+    fn send(req: Request) -> str fails { Error } { exchange(base, key, req)? }
+    fn stream(path: str, after: Option<str>, on_frame: |Frame| -> bool) fails { Error } {
+        read_stream(authorized("GET", base, path, key)?, after, on_frame)?
+    }
+}
+
+priv fn read<T: std.Json>(text: str) -> T fails { Error } {
+    std.json.decode<T>(text) catch { bad => fail .BadReply(bad.format()) }
+}
+
+priv fn get(path: str) -> str needs { Api } fails { Error } {
+    Api.send(Request { method: "GET", path: path.clone() })?
+}
+
+priv fn send(method: str, path: str, body: str) -> str needs { Api } fails { Error } {
+    Api.send(Request { method: method.clone(), path: path.clone(), body: body.clone() })?
+}
+
+/// Builds `?a=b&c=d` from the parameters that are set.
+pub struct Query { priv text: str = "" }
+
+pub fn Query.new() -> Query { Query {} }
+
+pub fn Query.with(move q: Query, name: str, value: str) -> Query {
+    if value.is_empty() { return q }
+    q.text.push(if q.text.is_empty() { "?" } else { "&" })
+    q.text.push(name)
+    q.text.push("=")
+    std.url.encode_component(mut q.text, value)
+    q
+}
+
+pub fn Query.maybe(move q: Query, name: str, value: Option<str>) -> Query {
+    if value is .Some(v) { q.with(name, v) } else { q }
+}
+
+/// One part of a path. Codes and ids come from people, so they are escaped.
+priv fn seg(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// A page of a list. No cursor means it is the last one.
+@derive(Eq, Show, std.Json)
+pub struct Page<T> { items: Vec<T>, cursor: Option<str> = .None }
+
+/// Dollars and credits, which the API may also spell "Infinity" or null.
+@derive(Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct Amount { @std.Json(raw: true) priv raw: str }
+
+pub fn Amount.value(a: Amount) -> Option<f64> {
+    .Some(std.num.parse_f64(a.raw) catch { std.Malformed { .. } => return .None })
+}
+
+pub fn Amount.of(raw: str) -> Amount { Amount { raw: raw.clone() } }

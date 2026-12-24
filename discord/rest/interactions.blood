@@ -1,0 +1,64 @@
+/// Answers to slash commands, buttons and modals. Discord waits three seconds for the first one;
+/// after `defer` there are fifteen minutes for the rest.
+namespace discord
+
+@derive(Copy, std.Json)
+priv struct Response<T> { @std.Json(rename: "type") kind: u64, data: T }
+
+@derive(Copy, std.Json)
+priv struct Bare { @std.Json(rename: "type") kind: u64 }
+
+@derive(Copy, std.Json)
+priv struct Flags { flags: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Choice { name: str, value: str }
+
+@derive(std.Json)
+priv struct Choices { choices: Vec<Choice> }
+
+priv fn respond(i: Interaction, move body: Body) needs { Rest } fails { RestError } {
+    let _ = call("POST", "/interactions/${i.id}/${i.token}/callback", move body)?
+}
+
+/// Says "thinking" now; `edit_reply` fills it in.
+pub fn defer_reply(i: Interaction, private: bool) needs { Rest } fails { RestError } {
+    let flags = if private { EPHEMERAL } else { 0 }
+    respond(i, json_body(Response<Flags> { kind: 5, data: Flags { flags } }))?
+}
+
+/// Accepts a button press without changing the message yet.
+pub fn defer_update(i: Interaction) needs { Rest } fails { RestError } {
+    respond(i, json_body(Bare { kind: 6 }))?
+}
+
+pub fn reply(i: Interaction, m: NewMessage) needs { Rest } fails { RestError } {
+    respond(i, json_body(Response<NewMessage> { kind: 4, data: m.clone() }))?
+}
+
+pub fn show_modal(i: Interaction, m: Modal) needs { Rest } fails { RestError } {
+    respond(i, json_body(Response<Modal> { kind: 9, data: m.clone() }))?
+}
+
+/// Up to 25 suggestions while an option is typed.
+pub fn suggest(i: Interaction, move choices: Vec<Choice>) needs { Rest } fails { RestError } {
+    if choices.len() > 25 { choices.truncate(25) }
+    respond(i, json_body(Response<Choices> { kind: 8, data: Choices { choices } }))?
+}
+
+pub fn edit_reply(i: Interaction, m: NewMessage) -> Message needs { Rest } fails { RestError } {
+    read<Message>(call("PATCH", "/webhooks/${i.application_id}/${i.token}/messages/@original", json_body(m))?)?
+}
+
+pub fn edit_reply_with_files(i: Interaction, m: NewMessage, move files: Vec<File>) -> Message needs { Rest } fails { RestError } {
+    let path = "/webhooks/${i.application_id}/${i.token}/messages/@original"
+    read<Message>(call("PATCH", path, .Upload { json: std.json.encode(m), files })?)?
+}
+
+pub fn delete_reply(i: Interaction) needs { Rest } fails { RestError } {
+    let _ = call("DELETE", "/webhooks/${i.application_id}/${i.token}/messages/@original", .Empty)?
+}
+
+pub fn follow_up(i: Interaction, m: NewMessage) -> Message needs { Rest } fails { RestError } {
+    read<Message>(call("POST", "/webhooks/${i.application_id}/${i.token}", json_body(m))?)?
+}

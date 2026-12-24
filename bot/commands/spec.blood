@@ -1,0 +1,285 @@
+/// Every command the bot registers, in the order Discord shows them.
+namespace bot
+
+priv fn text(name: str, about: str) -> discord.CommandOption { discord.option(.Text, name, about) }
+priv fn need(name: str, about: str) -> discord.CommandOption { text(name, about).needed() }
+priv fn flag(name: str, about: str) -> discord.CommandOption { discord.option(.Boolean, name, about) }
+/// An option that suggests what exists. Its name decides the list: see `suggest.blood`.
+priv fn from_list(name: str, about: str) -> discord.CommandOption { text(name, about).suggested() }
+priv fn sub(name: str, about: str, move options: Vec<discord.CommandOption>) -> discord.CommandOption {
+    discord.subcommand(name, about, move options)
+}
+
+pub const SIZES: [str; 6] = ["small", "medium", "large", "ultra", "hyper", "bigguy"]
+priv const EFFORTS: [str; 9] = ["none", "instant", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+priv const COLORS: [str; 9] = ["gray", "blue", "purple", "pink", "red", "orange", "yellow", "lime", "green"]
+priv const THRESHOLDS: [str; 3] = ["low", "medium", "high"]
+
+priv fn a_thread() -> discord.CommandOption { from_list("thread", "The Capy thread, when it isn't the one linked here") }
+priv fn a_project() -> discord.CommandOption { from_list("project", "The project, when it isn't your usual one") }
+priv fn a_pull() -> discord.CommandOption { need("pull", "owner/repo#12, or the address of the pull request") }
+
+priv fn ask_command() -> discord.Command {
+    discord.slash("ask", "Start a Capy thread", [
+        text("prompt", "What Capy should do. Leave it out to write in a larger box"),
+        a_project(),
+        from_list("model", "The model to run"),
+        text("effort", "How hard the model thinks. Needs a model").one_of(EFFORTS),
+        text("size", "The machine").one_of(SIZES),
+        from_list("captain", "Put the thread in this Captain's crew"),
+        from_list("dock", "Run it on this dock"),
+        text("title", "A title of your own"),
+        flag("private", "Only you and the people you share it with can see it"),
+    ])
+}
+
+priv fn thread_command() -> discord.Command {
+    discord.slash("thread", "Capy threads", [
+        sub("list", "The latest threads", [a_project()]),
+        sub("show", "What a thread is doing", [a_thread()]),
+        sub("open", "Mirror a Capy thread here", [from_list("thread", "The Capy thread").needed()]),
+        sub("say", "Send a message", [
+            need("message", "What to say"),
+            a_thread(),
+            text("delivery", "How it reaches a thread that is working").one_of(["steer", "queue", "interrupt"]),
+            from_list("model", "Switch to this model"),
+        ]),
+        sub("stop", "Stop the current run", [a_thread()]),
+        sub("log", "Read the transcript", [a_thread()]),
+        sub("subagents", "The subagents of a thread", [a_thread()]),
+        sub("files", "Files in a thread", [a_thread()]),
+        sub("rename", "Give a thread a title", [text("title", "Leave it out to let Capy pick one"), a_thread()]),
+        sub("move", "Move a thread to another project", [from_list("project", "Leave it out for no project"), a_thread()]),
+        sub("pin", "Pin a thread to your sidebar", [a_thread()]),
+        sub("unpin", "Unpin a thread", [a_thread()]),
+        sub("archive", "Archive a thread", [a_thread()]),
+        sub("unarchive", "Reopen an archived thread", [a_thread()]),
+        sub("takeover", "Become the owner of a thread", [a_thread()]),
+        sub("join", "Become a member of a thread", [a_thread()]),
+        sub("leave", "Stop being a member of a thread", [a_thread()]),
+        sub("subscribe", "Keep a thread in your sidebar", [a_thread()]),
+        sub("unsubscribe", "Take a thread off your sidebar", [a_thread()]),
+        sub("read", "Mark a thread as read", [a_thread()]),
+        sub("unread", "Mark a thread as unread", [a_thread()]),
+        sub("unlink", "Stop mirroring the Capy thread here", []),
+    ])
+}
+
+priv fn captain_command() -> discord.Command {
+    let which = from_list("captain", "The Captain").needed()
+    discord.slash("captain", "Captains and their crews", [
+        sub("list", "Every Captain", []),
+        sub("show", "One Captain", [which.clone()]),
+        sub("talk", "Talk with a Captain here", [which.clone()]),
+        sub("create", "Create a Captain", [
+            need("name", "What to call it"),
+            text("brief", "What it is for and what to start on"),
+            a_project(),
+            from_list("model", "The model it runs"),
+        ]),
+        sub("digest", "The Captain's own notes", [which.clone()]),
+        sub("crew", "The threads a Captain runs", [which.clone()]),
+        sub("recruit", "Add a thread to the crew", [which.clone(), a_thread()]),
+        sub("dismiss", "Take a thread out of the crew", [which, a_thread()]),
+    ])
+}
+
+priv fn issue_command() -> discord.Command {
+    let which = from_list("issue", "The issue, such as CAP-12").needed()
+    let fields = [
+        text("description", "Details, in Markdown"),
+        text("priority", "How much it matters").one_of(PRIORITIES),
+        from_list("state", "Where it stands"),
+        from_list("person", "Who has it"),
+        from_list("label", "A label"),
+        text("due", "A date, such as 2027-01-31"),
+        text("parent", "The issue it belongs to"),
+    ]
+    let create: Vec<discord.CommandOption> = [need("title", "What it is about"), a_project()]
+    let edit: Vec<discord.CommandOption> = [which.clone(), text("title", "What it is about")]
+    for f in fields {
+        create.push(f.clone())
+        edit.push(f.clone())
+    }
+    discord.slash("issue", "Issues", [
+        sub("list", "Issues, newest change first", [
+            text("search", "Words to look for"),
+            from_list("project", "Only this project"),
+            text("status", "Open unless you say otherwise").one_of(["open", "closed", "all"]),
+            text("priority", "Only this priority").one_of(PRIORITIES),
+            from_list("person", "Only this person's"),
+            from_list("label", "Only this label"),
+        ]),
+        sub("show", "One issue", [which.clone()]),
+        sub("create", "File an issue", move create),
+        sub("edit", "Change an issue", move edit),
+        sub("comment", "Comment on an issue", [which.clone(), need("text", "The comment")]),
+        sub("comments", "Read the comments", [which.clone()]),
+        sub("relations", "Issues it blocks, waits for or belongs with", [which.clone()]),
+        sub("history", "What happened to an issue", [which.clone()]),
+        sub("files", "Files on an issue", [which.clone()]),
+        sub("relate", "Tie two issues together", [
+            which.clone(),
+            need("relation", "What the first one does to the other").one_of(["blocks", "blocked_by", "related"]),
+            from_list("other", "The other issue").needed(),
+        ]),
+        sub("unrelate", "Undo a relation", [which.clone(), from_list("other", "The other issue").needed()]),
+        sub("link", "Link a pull request or a thread", [which.clone(), text("pull", "owner/repo#12"), a_thread()]),
+        sub("unlink", "Remove a link", [which, text("pull", "owner/repo#12"), a_thread()]),
+    ])
+}
+
+priv fn board_command() -> discord.Command {
+    let state = from_list("state", "The state").needed()
+    let label = from_list("label", "The label").needed()
+    let color = text("color", "Its color").one_of(COLORS)
+    discord.slash("board", "Issue states, labels and codes", [
+        sub("show", "States, labels and the code prefix", []),
+        sub("state-add", "Add a state", [
+            need("name", "Its name"),
+            need("type", "Whether issues in it are done").one_of(["open", "closed"]),
+            color.clone().needed(),
+            need("icon", "An icon, such as half, check, clock, eye, rocket or bug"),
+        ]),
+        sub("state-edit", "Change a state", [state.clone(), text("name", "Its name"), color.clone(), text("icon", "Its icon")]),
+        sub("state-order", "Set the order of the states", [need("order", "Every state by name, separated by commas")]),
+        sub("state-default", "Where new issues start", [state.clone()]),
+        sub("state-delete", "Delete a state", [state, from_list("move-to", "Where its issues go")]),
+        sub("label-add", "Add a label", [need("name", "Its name"), color.clone().needed()]),
+        sub("label-edit", "Change a label", [label.clone(), text("name", "Its name"), color]),
+        sub("label-delete", "Delete a label", [label]),
+        sub("prefix", "Set the letters issue codes start with", [text("letters", "Leave it out for Capy's own")]),
+    ])
+}
+
+priv fn automation_command() -> discord.Command {
+    let which = from_list("automation", "The automation").needed()
+    let shape = [
+        text("cron", "When, such as 0 9 * * 1-5"),
+        text("timezone", "The clock it follows, such as Europe/Copenhagen"),
+        from_list("model", "The model it runs"),
+    ]
+    let create: Vec<discord.CommandOption> = [
+        need("name", "What to call it"),
+        need("prompt", "What Capy should do each time"),
+        a_project(),
+        flag("webhook", "Run when an address is called, instead of on a schedule"),
+    ]
+    let edit: Vec<discord.CommandOption> = [which.clone(), text("name", "What to call it"), text("prompt", "What Capy should do each time")]
+    for o in shape {
+        create.push(o.clone())
+        edit.push(o.clone())
+    }
+    discord.slash("automation", "Prompts that run by themselves", [
+        sub("list", "Every automation", [from_list("project", "Only this project")]),
+        sub("show", "One automation", [which.clone()]),
+        sub("create", "Create an automation", move create),
+        sub("edit", "Change an automation", move edit),
+        sub("run", "Run it now", [which.clone()]),
+        sub("runs", "The latest runs", [which.clone()]),
+        sub("enable", "Turn it on", [which.clone()]),
+        sub("disable", "Turn it off", [which.clone()]),
+        sub("delete", "Delete it. You can restore it later", [which.clone()]),
+        sub("restore", "Bring back a deleted automation", [need("automation", "Its id")]),
+        sub("webhook", "Replace its webhook address", [which.clone()]),
+        sub("batches", "Webhook calls waiting to run together", [which]),
+    ])
+}
+
+priv fn review_command() -> discord.Command {
+    let repo = need("repo", "owner/repo")
+    let any_repo = text("repo", "owner/repo. Leave it out for every repository")
+    discord.slash("review", "Code reviews", [
+        sub("start", "Review a pull request", [
+            a_pull(),
+            flag("again", "Review the same commit once more"),
+            text("tier", "How thorough").one_of(THRESHOLDS),
+        ]),
+        sub("show", "What the review of a pull request found", [a_pull()]),
+        sub("settings", "How a repository is reviewed", [repo.clone()]),
+        sub("configure", "Change how a repository is reviewed", [
+            repo,
+            text("automatic", "When reviews start by themselves").one_of(["off", "once", "always"]),
+            text("threshold", "The mildest finding to post").one_of(THRESHOLDS),
+            flag("investigate", "Post findings that need a closer look"),
+            flag("notes", "Post notes"),
+            flag("status-check", "Post a status check"),
+        ]),
+        sub("rules", "What reviews are told to look for", [any_repo.clone()]),
+        sub("rule-add", "Add a rule", [need("text", "The rule"), any_repo.clone(), text("paths", "Only these paths, separated by commas")]),
+        sub("rule-edit", "Change a rule", [
+            from_list("rule", "The rule").needed(),
+            text("text", "The rule"),
+            flag("active", "Whether reviews use it"),
+        ]),
+        sub("rule-delete", "Delete a rule", [from_list("rule", "The rule").needed()]),
+        sub("filters", "Which pull requests are skipped", []),
+        sub("filter-add", "Skip pull requests like these", [
+            need("field", "What to look at").one_of(["label", "base_branch", "title_or_body", "author"]),
+            need("values", "What to match, separated by commas"),
+            flag("not", "Match everything else instead"),
+            any_repo.clone(),
+        ]),
+        sub("filter-delete", "Delete a filter", [from_list("filter", "The filter").needed()]),
+        sub("ignore-add", "Leave files out of reviews", [need("paths", "Patterns, separated by commas"), any_repo]),
+        sub("ignore-delete", "Review those files again", [from_list("ignored", "The entry").needed()]),
+    ])
+}
+
+priv fn project_command() -> discord.Command {
+    discord.slash("project", "Projects and their variables", [
+        sub("list", "Every project", []),
+        sub("show", "One project", [a_project()]),
+        sub("use", "Pick the project new threads start in", [
+            from_list("project", "The project").needed(),
+            text("for", "You, unless you say otherwise").one_of(["me", "this channel"]),
+        ]),
+        sub("variables", "Names of the environment variables", [a_project()]),
+        sub("variable-set", "Set an environment variable", [need("name", "Its name"), a_project()]),
+        sub("variable-delete", "Delete an environment variable", [need("name", "Its name"), a_project()]),
+    ])
+}
+
+priv fn folder_command() -> discord.Command {
+    let which = from_list("folder", "The folder").needed()
+    discord.slash("folder", "Folders", [
+        sub("list", "Every folder", []),
+        sub("show", "Threads in a folder", [which.clone()]),
+        sub("add", "File a thread", [which.clone(), a_thread()]),
+        sub("remove", "Take a thread out", [which, a_thread()]),
+    ])
+}
+
+priv fn usage_command() -> discord.Command {
+    discord.slash("usage", "What Capy costs", [
+        sub("balance", "What is left this period", []),
+        sub("report", "Spend by model and person", [text("from", "A date, such as 2026-12-01"), text("to", "A date")]),
+        sub("daily", "Spend day by day", [discord.option(.Integer, "days", "How many days back, 7 unless you say otherwise").between(1, 31)]),
+    ])
+}
+
+pub const ASK_ABOUT: str = "Ask Capy"
+pub const FILE_ISSUE: str = "File as Capy issue"
+
+pub fn all_commands() -> Vec<discord.Command> {
+    [
+        discord.slash("capy", "Everything in one panel", []),
+        ask_command(),
+        thread_command(),
+        captain_command(),
+        issue_command(),
+        board_command(),
+        automation_command(),
+        review_command(),
+        project_command(),
+        folder_command(),
+        usage_command(),
+        discord.slash("new", "Start over: the next message here begins a new thread", []),
+        discord.slash("models", "Models you can run", []),
+        discord.slash("docks", "Docks you can run on", []),
+        discord.slash("me", "Say who you are in Capy, so threads you start are yours", [from_list("person", "Your Capy account")]),
+        discord.slash("help", "What the bot can do", []),
+        discord.message_command(ASK_ABOUT),
+        discord.message_command(FILE_ISSUE),
+    ]
+}

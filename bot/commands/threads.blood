@@ -1,0 +1,286 @@
+/// `/ask`, `/new` and `/thread`.
+namespace bot
+
+/// What `More` offers under a thread. The values are read by `more_about`.
+priv fn more_menu(id: str) -> discord.Component {
+    let choices = [
+        ("Read the transcript", "log"), ("Files", "files"), ("Subagents", "subagents"), ("Rename", "rename"),
+        ("Pin", "pin"), ("Unpin", "unpin"), ("Mark as read", "read"), ("Mark as unread", "unread"),
+    ]
+    discord.select("more:$id", "More", [discord.SelectOption { label: c.0.clone(), value: c.1.clone() } for c in choices])
+}
+
+/// Where a thread is already mirrored, as a link.
+priv fn elsewhere(place: Place, thread: str) -> Option<discord.Component> needs { Store } {
+    for l in Store.read().links {
+        if l.thread == thread && l.channel != place.channel {
+            return .Some(discord.link_button("Go to it", "https://discord.com/channels/${place.guild ?? "@me"}/${l.channel}"))
+        }
+    }
+    .None
+}
+
+/// A thread and everything that can be done with it.
+pub fn thread_card(place: Place, t: capy.Thread) -> Answer needs { Catalog, Store } {
+    let out = "### ${plain(t.name())}\n${status_line(t)}\n"
+    if t.ask is .Some(a) && a.text is .Some(q) { out.push("**Waiting for you:** ${discord.clip(q, 800)}\n") }
+    let facts: Vec<str> = []
+    if t.project_id is .Some(p) { facts.push(plain(name_of(.Projects, p))) }
+    if t.captain is .Some(c) { facts.push("in ${plain(c.name)}'s crew") }
+    if t.last_model_id is .Some(m) { facts.push(name_of(.Models, m)) }
+    if t.visibility == .Some("private") { facts.push("private") }
+    if !facts.is_empty() { out.push("-# ${std.text.join(facts, ", ")}\n") }
+    out.push("-# Started ${ago(t.created_at)}")
+    let main: Vec<discord.Component> = []
+    if elsewhere(place, t.id) is .Some(b) { main.push(b.clone()) } else { main.push(discord.button(.Primary, "Open here", "open:${t.id}")) }
+    main.push(go("Message", "tell:${t.id}"))
+    if t.status == "working" || t.status == "waiting" { main.push(go("Stop", "stop:${t.id}")) }
+    main.push(if t.archived { go("Unarchive", "unarchive:${t.id}") } else { go("Archive", "archive:${t.id}") })
+    say(out).with_buttons(move main).with_buttons([more_menu(t.id)]).with_buttons([go("All threads", "threads::"), go("Refresh", "show:${t.id}")])
+}
+
+pub fn thread_item(t: capy.Thread) -> Item {
+    let when = if t.last_activity_at is .Some(at) { ", ${ago(at)}" } else { "" }
+    let asking = if t.needs_you == .Some(true) { ", needs you" } else { "" }
+    item("**${plain(t.name())}**\n-# ${t.status}$asking$when", "Open", "show:${t.id}")
+}
+
+/// Lets a list be narrowed to one project.
+priv fn project_menu(now: str) -> discord.Component needs { Catalog } {
+    let options = [discord.SelectOption { label: "Every project", value: "all", default: now.is_empty() }]
+    let all: Vec<discord.SelectOption> = options.to_vec()
+    for c in Catalog.list(.Projects) ?? [] { all.push(discord.SelectOption { label: c.name.clone(), value: c.value.clone(), default: c.value == now }) }
+    discord.select("in-project", "Project", move all)
+}
+
+/// A page of threads, newest first.
+pub fn threads_page(project: str, cursor: str) -> Answer needs { capy.Api, Catalog } fails { capy.Error } {
+    let page = capy.list_threads(project, PAGE, if cursor.is_empty() { .None } else { .Some(cursor.clone()) })?
+    let steps: Vec<discord.Component> = [discord.button(.Primary, "New thread", "ask")]
+    if !cursor.is_empty() { steps.push(go("Newest", "threads:$project:")) }
+    if page.cursor is .Some(next) { steps.push(go("Next", "threads:$project:$next")) }
+    steps.push(go("Home", "home"))
+    say(if page.items.is_empty() { "### Threads\nNo threads here yet." } else { "### Threads" })
+        .with_items([thread_item(t) for t in page.items]).with_buttons([project_menu(project)]).with_buttons(move steps)
+}
+
+/// Mirrors a thread here: in a Discord thread of its own, or in place for a DM or an unused thread.
+/// Answers with the channel it opened in.
+pub fn open_here(place: Place, thread: str, name: str, hidden: bool) -> str
+    needs { capy.Api, discord.Rest, Store, Hub }
+    fails { capy.Error, discord.RestError, Refusal }
+{
+    let tail = read_tail(thread)?
+    let channel = place.channel.clone()
+    if place.is_thread() {
+        if Store.read().link(channel) is .Some(l) && l.thread != thread {
+            fail refuse("This Discord thread already mirrors another Capy thread. Use `/thread unlink` first.")
+        }
+    } else if !place.is_dm() {
+        channel = discord.start_empty_thread(place.channel, name, hidden)?.id
+    }
+    tie(channel, thread, place.user, tail.cursor)
+    let opening = "<@${place.user}> ${plain(name)} is open here. What you write goes to Capy."
+    if tail.reply is .Some(last) { opening.push("\n${muted("The latest reply:")}\n${to_discord(last)}") }
+    let mentions = discord.AllowedMentions { users: [place.user.clone()] }
+    for part in split_message(opening) {
+        let _ = discord.create_message(channel, discord.NewMessage { allowed_mentions: mentions.clone(), ..discord.text_message(part) })?
+    }
+    channel
+}
+
+/// A button that takes the person to a channel.
+pub fn visit(place: Place, channel: str) -> discord.Component {
+    discord.link_button("Go to it", "https://discord.com/channels/${place.guild ?? "@me"}/$channel")
+}
+
+pub fn opened(place: Place, channel: str) -> Answer {
+    if channel == place.channel { return say("Linked. What you write here goes to Capy.") }
+    say("Open in <#$channel>.").with_buttons([visit(place, channel), go("Home", "home")])
+}
+
+pub fn opening_of(c: Ctx, prompt: str) -> Opening
+    needs { Catalog, Store, DefaultProject }
+    fails { capy.Error, Refusal }
+{
+    Opening {
+        prompt: prompt.clone(),
+        request: "$OWN_KEY${c.id}",
+        project: .Some(c.project()?),
+        title: c.get("title"),
+        model: c.get("model"),
+        effort: c.get("effort"),
+        size: c.get("size"),
+        captain: c.pick("captain", .Captains)?,
+        dock: c.pick("dock", .Docks)?,
+        hidden: c.flag("private") == .Some(true),
+    }
+}
+
+pub struct Begun { thread: str, answer: Answer }
+
+/// Starts the thread and gives it a place in Discord.
+pub fn begin(place: Place, o: Opening) -> Begun
+    needs { capy.Api, discord.Rest, Store, Catalog, Hub }
+    fails { capy.Error, discord.RestError, Refusal }
+{
+    if place.is_thread() && Store.read().link(place.channel) is .Some(_) {
+        fail refuse("This Discord thread already mirrors a Capy thread. Ask in a channel instead, or use `/new` first.")
+    }
+    let t = open_thread(place, o)?
+    Catalog.refresh()
+    if place.is_thread() || place.is_dm() {
+        tie(place.channel, t.id, place.user, .None)
+        return Begun { thread: t.id, answer: say("Capy is on it. What you write here goes to the same thread.") }
+    }
+    let name = if o.title is .Some(title) { title.clone() } else { o.prompt.clone() }
+    let made = discord.start_empty_thread(place.channel, name, o.hidden)?
+    let mentions = discord.AllowedMentions { users: [place.user.clone()] }
+    let quoted = std.text.join([("> $line") for line in discord.clip(o.prompt, 1500).lines()], "\n")
+    let _ = discord.create_message(made.id, discord.NewMessage { allowed_mentions: mentions, ..discord.text_message("<@${place.user}> asked:\n$quoted") })?
+    tie(made.id, t.id, place.user, .None)
+    Begun { thread: t.id, answer: say("Capy is on it in <#${made.id}>.").with_buttons([visit(place, made.id), go("Home", "home")]) }
+}
+
+priv fn log_text(t: capy.Transcript) -> str {
+    let out = ""
+    for m in t.items {
+        match m.source {
+            "tool" => out.push("- ${m.text.replace("\n", " ")}\n"),
+            "assistant" => out.push("\nCapy, ${m.created_at}\n${m.text}\n\n"),
+            _ => out.push("\n${m.author_name ?? "Someone"}, ${m.created_at}\n${m.text}\n\n"),
+        }
+    }
+    out
+}
+
+/// A subagent and what it did.
+pub fn subagent_card(id: str) -> Answer needs { capy.Api } fails { capy.Error } {
+    let s = capy.get_subagent(id)?
+    let page = capy.subagent_messages(id, .None)?
+    let text = log_text(capy.Transcript { items: page.items })
+    let a = say("### ${plain(s.title ?? "Untitled")}\n-# Subagent ${s.subagent_path}, ${s.status}").with_buttons([go("Back to the thread", "show:${s.thread_id}")])
+    if text.is_empty() { a } else { Answer { files: [text_file("transcript.md", text)], ..a } }
+}
+
+/// Looks something up about a thread, or marks it, by the names the `More` menu and `/thread` share.
+pub fn more_about(place: Place, id: str, what: str) -> Answer
+    needs { capy.Api, Store, Catalog }
+    fails { capy.Error, Refusal }
+{
+    let member = Store.read().members.lookup(place.user)
+    let note = match what {
+        "log" => {
+            let page = capy.messages_before(id, END, 200)?
+            let a = Answer { files: [text_file("transcript.md", log_text(page))], ..say("### Transcript\nThe latest part of it.") }
+            return a.with_buttons([go("Back", "show:$id")])
+        }
+        "files" => return files_of(id)?.with_buttons([go("Back", "show:$id")]),
+        "subagents" => {
+            let all = capy.list_subagents(id)?.items
+            let items: Vec<Item> = []
+            for s in all {
+                if items.len() < PAGE { items.push(item("**${s.subagent_path} ${plain(s.title ?? "Untitled")}**\n-# ${s.status}", "Read", "subagent:${s.id}")) }
+            }
+            let more = if all.len() > PAGE { "\n${muted("The first $PAGE of ${all.len()}")}" } else { "" }
+            return say(if all.is_empty() { "### Subagents\nNone." } else { "### Subagents$more" }).with_items(move items).with_buttons([go("Back", "show:$id")])
+        }
+        "pin" => {
+            capy.pin_thread(id, member, true)?
+            "Pinned."
+        }
+        "unpin" => {
+            capy.pin_thread(id, member, false)?
+            "Unpinned."
+        }
+        "read" => {
+            if read_tail(id)?.cursor is .Some(last) { let _ = capy.mark_read(id, last)? }
+            "Marked as read."
+        }
+        "unread" => {
+            let _ = capy.mark_unread(id)?
+            "Marked as unread."
+        }
+        _ => fail refuse("I don't know that command."),
+    }
+    thread_card(place, capy.get_thread(id)?).noting(note)
+}
+
+pub fn thread_commands(c: Ctx, name: str) -> Answer
+    needs { capy.Api, discord.Rest, Store, Catalog, Hub }
+    fails { capy.Error, discord.RestError, Refusal }
+{
+    if name == "list" { return threads_page(c.pick("project", .Projects)? ?? "", "")? }
+    if name == "unlink" {
+        if Store.read().link(c.place.channel) is .None { fail refuse("Nothing is linked here.") }
+        Store.change(.Remove { channel: c.place.channel.clone() })
+        return say("Unlinked. The Capy thread carries on without this channel.")
+    }
+    let id = c.thread()?
+    match name {
+        "show" => thread_card(c.place, capy.get_thread(id)?),
+        "open" => {
+            let t = capy.get_thread(id)?
+            opened(c.place, open_here(c.place, id, t.name(), t.visibility == .Some("private"))?)
+        }
+        "say" => tell_thread(id, c.need("message")?, c.get("delivery") ?? "steer", c.pick("model", .Models)?, c.id)?,
+        "stop" => {
+            capy.interrupt(id)?
+            say("Stopped.")
+        }
+        "rename" => {
+            let t = if c.get("title") is .Some(title) { capy.rename_thread(id, title)? } else { capy.act_on_thread(id, .NewTitle)? }
+            say("Now called ${plain(t.name())}.")
+        }
+        "move" => {
+            let project = c.pick("project", .Projects)?
+            let _ = capy.move_thread(id, project)?
+            say(if project is .Some(p) { "Moved to ${plain(name_of(.Projects, p))}." } else { "Taken out of its project." })
+        }
+        "archive" => thread_card(c.place, capy.act_on_thread(id, .Archive)?),
+        "unarchive" => thread_card(c.place, capy.act_on_thread(id, .Unarchive)?),
+        "takeover" => thread_card(c.place, capy.act_on_thread(id, .TakeOver)?).noting("Now owned by the account behind this bot."),
+        "join" => thread_card(c.place, capy.act_on_thread(id, .Join)?).noting("Joined."),
+        "leave" => {
+            capy.leave_thread(id)?
+            say("Left.")
+        }
+        "subscribe" => thread_card(c.place, capy.act_on_thread(id, .Subscribe)?).noting("In your sidebar."),
+        "unsubscribe" => thread_card(c.place, capy.act_on_thread(id, .Unsubscribe)?).noting("Off your sidebar."),
+        _ => more_about(c.place, id, name)?,
+    }
+}
+
+/// Sends a message to a thread from a command or a form.
+pub fn tell_thread(id: str, text: str, delivery: str, model: Option<str>, request: str) -> Answer
+    needs { capy.Api, Store, Hub }
+    fails { capy.Error }
+{
+    let choice: Option<capy.ModelChoice> = if model is .Some(m) { .Some(capy.ModelChoice { model_id: m.clone() }) } else { .None }
+    let sent = capy.send_message(id, capy.NewMessage {
+        text: text.clone(),
+        delivery: .Some(delivery.clone()),
+        model: choice,
+        client_key: .Some("$OWN_KEY$request"),
+    })?
+    for l in Store.read().links { if l.thread == id { Hub.wake(l.channel) } }
+    if delivery != "queue" { return say("Sent.").with_buttons([go("See the thread", "show:$id")]) }
+    say("Queued until the current work is done.").with_buttons([
+        discord.button(.Primary, "Send now", "now:$id:${sent.id}"),
+        go("Take back", "back:$id:${sent.id}"),
+    ])
+}
+
+priv fn files_of(id: str) -> Answer needs { capy.Api } fails { capy.Error } {
+    let all = capy.thread_files(id)?.items
+    if all.is_empty() { return say("### Files\nNone.") }
+    let out = "### Files\n"
+    let shown: u64 = 0
+    for f in all {
+        if shown == 12 { break }
+        shown += 1
+        out.push("[${plain(f.name)}](${capy.file_url(id, f.id)?})\n-# ${size_text(f.size_bytes)}, ${ago(f.created_at)}\n")
+    }
+    if all.len() > shown { out.push(muted("${all.len() - shown} more in Capy")) }
+    say(out)
+}

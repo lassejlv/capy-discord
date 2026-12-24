@@ -1,0 +1,278 @@
+/// Forms: what they ask, and what happens when they are sent. A form's id is `verb:argument`, like
+/// a button's.
+namespace bot
+
+priv fn options_from(kind: Kind, now: str) -> Vec<discord.SelectOption> needs { Catalog } {
+    let out: Vec<discord.SelectOption> = []
+    let rest: Vec<discord.SelectOption> = []
+    // The present choice comes first, because a menu holds only 25.
+    for c in Catalog.list(kind) ?? [] {
+        let o = discord.SelectOption { label: c.name.clone(), value: c.value.clone(), default: c.value == now }
+        if o.default { out.push(o) } else { rest.push(o) }
+    }
+    out.append_move(move rest)
+    out
+}
+
+priv fn words(values: [str], now: str) -> Vec<discord.SelectOption> {
+    [discord.SelectOption { label: "${std.text.upper(v[..1])}${v[1..]}", value: v.clone(), default: v == now } for v in values]
+}
+
+priv fn project_field(place: Place, chosen: Option<str>) -> discord.Component
+    needs { Catalog, Store, DefaultProject }
+    fails { capy.Error, Refusal }
+{
+    let now = if chosen is .Some(c) { c.clone() } else { usual_project(place)? ?? "" }
+    discord.menu_field("Project", "", "project", true, options_from(.Projects, now))
+}
+
+/// The form behind `/ask` and every `New thread` button. `kept` names the options already given.
+pub fn ask_form(place: Place, title: str, id: str, prompt: str, needed: bool, given: discord.Call) -> discord.Modal
+    needs { Catalog, Store, DefaultProject }
+    fails { capy.Error, Refusal }
+{
+    let project: Option<str> = if given.find("project") is .Some(typed) { .Some(resolve(.Projects, typed)?) } else { .None }
+    let model = if given.find("model") is .Some(typed) { resolve(.Models, typed)? } else { "" }
+    let hidden = given.find("private") == .Some("true")
+    discord.Modal {
+        title: title.clone(),
+        custom_id: id.clone(),
+        components: [
+            discord.text_field("What should Capy do?", "prompt", true, needed, prompt),
+            project_field(place, project)?,
+            discord.menu_field("Model", "Your default unless you pick one", "model", false, options_from(.Models, model)),
+            discord.menu_field("Machine", "The project's own size unless you pick one", "size", false, words(SIZES, given.find("size") ?? "")),
+            discord.menu_field("Who can see it", "", "who", true, [
+                discord.SelectOption { label: "Everyone in the organization", value: "org", default: !hidden },
+                discord.SelectOption { label: "Only you", value: "private", default: hidden },
+            ]),
+        ],
+    }
+}
+
+priv fn nothing_given() -> discord.Call { discord.Call { path: "", options: [] } }
+
+/// The form a button or menu opens instead of acting at once, if it has one.
+pub fn form_for(i: discord.Interaction, place: Place, verb: str, rest: str) -> Option<discord.Modal>
+    needs { capy.Api, Catalog, Store, DefaultProject }
+    fails { capy.Error, Refusal }
+{
+    let id = "$verb:$rest"
+    let form = match verb {
+        "ask" => ask_form(place, "New thread", "ask:", "", true, nothing_given())?,
+        "tell" => discord.Modal {
+            title: "Message",
+            custom_id: id,
+            components: [
+                discord.text_field("What do you want to say?", "text", true, true, ""),
+                discord.menu_field("If it's working", "", "delivery", true, [
+                    discord.SelectOption { label: "Read it at the next step", value: "steer", default: true },
+                    discord.SelectOption { label: "Wait until the work is done", value: "queue" },
+                    discord.SelectOption { label: "Stop and read it now", value: "interrupt" },
+                ]),
+            ],
+        },
+        "more" if picked(i) == "rename" => discord.Modal {
+            title: "Rename",
+            custom_id: "title:$rest",
+            components: [discord.text_field("Title. Leave it empty to let Capy pick", "title", false, false, name_of(.Threads { project: "" }, rest).replace(rest, ""))],
+        },
+        "new-captain" => discord.Modal {
+            title: "New Captain",
+            custom_id: "new-captain:",
+            components: [
+                discord.text_field("Name", "name", false, true, ""),
+                discord.text_field("What is it for?", "brief", true, false, ""),
+                project_field(place, .None)?,
+                discord.menu_field("Model", "Your default unless you pick one", "model", false, options_from(.Models, "")),
+            ],
+        },
+        "new-issue" => issue_form(place, "new-issue:", "", "")?,
+        "note" => discord.Modal { title: "Comment on $rest", custom_id: id, components: [discord.text_field("Comment", "text", true, true, "")] },
+        "work" => {
+            let issue = capy.get_issue(rest)?
+            let given = discord.Call { path: "", options: [discord.DataOption { name: "project", kind: 3, value: std.json.encode(issue.project_id) }] }
+            ask_form(place, "Start a thread on $rest", "work:$rest", "Work on ${issue.code}: ${issue.title}", true, given)?
+        }
+        "new-auto" => automation_form(place, .None)?,
+        "edit-auto" => automation_form(place, .Some(capy.get_automation(rest)?))?,
+        _ => return .None,
+    }
+    .Some(form)
+}
+
+pub fn issue_form(place: Place, id: str, title: str, details: str) -> discord.Modal
+    needs { Catalog, Store, DefaultProject }
+    fails { capy.Error, Refusal }
+{
+    discord.Modal {
+        title: "New issue",
+        custom_id: id.clone(),
+        components: [
+            discord.text_field("Title", "title", false, true, title),
+            discord.text_field("Details", "details", true, false, details),
+            project_field(place, .None)?,
+            discord.menu_field("Priority", "", "priority", true, words(PRIORITIES, "normal")),
+            discord.menu_field("State", "", "state", false, options_from(.States, "")),
+        ],
+    }
+}
+
+priv fn automation_form(place: Place, now: Option<capy.Automation>) -> discord.Modal
+    needs { Catalog, Store, DefaultProject }
+    fails { capy.Error, Refusal }
+{
+    let name = ""
+    let prompt = ""
+    let cron = "0 9 * * 1-5"
+    let zone = "Europe/Copenhagen"
+    if now is .Some(a) {
+        name = a.name.clone()
+        prompt = a.prompt.clone()
+        cron = ""
+        for t in a.triggers {
+            if t.cron is .Some(c) { cron = c.clone() }
+            if t.timezone is .Some(z) { zone = z.clone() }
+        }
+    }
+    let fields: Vec<discord.Component> = [
+        discord.text_field("Name", "name", false, true, name),
+        discord.text_field("What should Capy do each time?", "prompt", true, true, prompt),
+        discord.text_field("When, as cron. Empty means by webhook", "cron", false, false, cron),
+        discord.text_field("Time zone", "timezone", false, false, zone),
+    ]
+    if now is .Some(a) { return discord.Modal { title: "Edit automation", custom_id: "edit-auto:${a.id}", components: fields } }
+    fields.push(project_field(place, .None)?)
+    discord.Modal { title: "New automation", custom_id: "new-auto:", components: fields }
+}
+
+/// The form a command opens instead of running, if it does.
+pub fn command_form(i: discord.Interaction, place: Place, call: discord.Call) -> Option<discord.Modal>
+    needs { Drafts, Catalog, Store, DefaultProject }
+    fails { capy.Error, Refusal }
+{
+    let target = if i.data is .Some(d) { (d.target_id ?? "").clone() } else { "" }
+    match call.path {
+        "ask" => {
+            if call.find("prompt") is .Some(_) { return .None }
+            Drafts.keep(i.id, call)
+            .Some(ask_form(place, "New thread", "ask:${i.id}", "", true, call)?)
+        }
+        "project variable-set" => {
+            let c = Ctx { call: call.clone(), place: place.clone(), id: i.id.clone() }
+            let name = c.need("name")?
+            let project = c.project()?
+            if name.len() > 60 { fail refuse("That name is too long for a Discord form. Set it in Capy instead.") }
+            // The value goes in a form so that it never sits in a command anyone can scroll back to.
+            .Some(discord.Modal {
+                title: discord.clip("Set $name", 45),
+                custom_id: "var:$project:$name",
+                components: [discord.text_field("Value", "value", true, true, ""), discord.text_field("Description", "description", false, false, "")],
+            })
+        }
+        path if path == ASK_ABOUT => .Some(ask_form(place, "Ask Capy about this", "about:$target", "", false, nothing_given())?),
+        path if path == FILE_ISSUE => {
+            let said = target_text(i, target)
+            .Some(issue_form(place, "file:$target", discord.clip(said.replace("\n", " "), 100), discord.clip(said, 3500))?)
+        }
+        _ => .None,
+    }
+}
+
+priv fn target_text(i: discord.Interaction, id: str) -> str {
+    if i.data is .Some(d) && d.resolved is .Some(r) && r.messages.lookup(id) is .Some(m) { return m.content.clone() }
+    ""
+}
+
+priv fn filled(i: discord.Interaction, name: str) -> Option<str> {
+    let v = i.field(name)
+    if v is .Some(t) && t.trim().is_empty() { .None } else { v }
+}
+
+/// What the thread form asked for, on top of the options its command already had.
+priv fn asked_for(i: discord.Interaction, given: discord.Call, place: Place, prompt: str) -> Opening
+    needs { Catalog }
+    fails { capy.Error, Refusal }
+{
+    let c = Ctx { call: given.clone(), place: place.clone(), id: i.id.clone() }
+    Opening {
+        prompt: prompt.clone(),
+        request: "$OWN_KEY${i.id}",
+        project: filled(i, "project"),
+        title: c.get("title"),
+        model: filled(i, "model"),
+        effort: c.get("effort"),
+        size: filled(i, "size"),
+        captain: c.pick("captain", .Captains)?,
+        dock: c.pick("dock", .Docks)?,
+        hidden: i.field("who") == .Some("private"),
+    }
+}
+
+priv fn issue_from(i: discord.Interaction, extra: str) -> Answer needs { capy.Api, Catalog } fails { capy.Error } {
+    let made = capy.create_issue(capy.IssueFields {
+        project_id: filled(i, "project"),
+        title: filled(i, "title"),
+        description: .Some("${i.field("details") ?? ""}$extra".trim()),
+        priority: filled(i, "priority"),
+        state_id: filled(i, "state"),
+    })?
+    issue_card(made).noting("Filed.")
+}
+
+/// Carries out a form that was sent.
+pub fn run_form(i: discord.Interaction, place: Place, verb: str, rest: str) -> Answer
+    needs { capy.Api, discord.Rest, Store, Catalog, Hub, Drafts }
+    fails { capy.Error, discord.RestError, Refusal }
+{
+    match verb {
+        "ask" => {
+            let given = if rest.is_empty() { nothing_given() } else { Drafts.get(rest) ?? nothing_given() }
+            begin(place, asked_for(i, given, place, i.field("prompt") ?? "")?)?.answer
+        }
+        "work" => {
+            let begun = begin(place, asked_for(i, nothing_given(), place, i.field("prompt") ?? "")?)?
+            let _ = capy.link_issue(rest, begun.thread, true)?
+            begun.answer
+        }
+        "about" => {
+            let m = discord.get_message(place.channel, rest)?
+            let wish = filled(i, "prompt") ?? "Take a look at this."
+            let quoted = discord.Quoted { id: m.id.clone(), author: m.author.clone(), content: m.content.clone() }
+            let whole = compose(discord.Message { referenced_message: .Some(quoted), ..m }, wish, true)
+            begin(place, Opening { title: .Some(discord.thread_name(wish)), ..asked_for(i, nothing_given(), place, whole)? })?.answer
+        }
+        "file" => {
+            let source = if place.guild is .Some(g) { "\n\nFrom https://discord.com/channels/$g/${place.channel}/$rest" } else { "" }
+            issue_from(i, source)?
+        }
+        "new-issue" => issue_from(i, "")?,
+        "note" => {
+            let _ = capy.comment_on_issue(rest, i.field("text") ?? "")?
+            comments_answer(rest)?
+        }
+        "tell" => tell_thread(rest, i.field("text") ?? "", filled(i, "delivery") ?? "steer", .None, i.id)?,
+        "title" => {
+            let t = if filled(i, "title") is .Some(title) { capy.rename_thread(rest, title)? } else { capy.act_on_thread(rest, .NewTitle)? }
+            Catalog.refresh()
+            thread_card(place, t).noting("Renamed.")
+        }
+        "new-captain" => create_captain(place, i.field("name") ?? "", i.field("project") ?? "", filled(i, "brief"), filled(i, "model"), i.id)?,
+        "new-auto" => {
+            let trigger = if filled(i, "cron") is .Some(cron) { capy.on_schedule(cron, filled(i, "timezone") ?? "UTC") } else { capy.on_webhook() }
+            create_automation(i.field("name") ?? "", i.field("prompt") ?? "", i.field("project") ?? "", [trigger], .None, i.id)?
+        }
+        "edit-auto" => {
+            let triggers = reschedule(capy.get_automation(rest)?, filled(i, "cron"), filled(i, "timezone"))?
+            let a = capy.update_automation(rest, capy.AutomationFields { name: filled(i, "name"), prompt: filled(i, "prompt"), triggers })?
+            Catalog.refresh()
+            automation_card(a).noting("Saved.")
+        }
+        "var" => {
+            let parts = std.text.split_once(rest, ":") catch { std.NotFound {} => fail refuse("I don't know that form.") }
+            capy.set_variable(parts.before, parts.after, i.field("value") ?? "", filled(i, "description"))?
+            say("Set `${parts.after}`. New machines get it.")
+        }
+        _ => fail refuse("I don't know that form."),
+    }
+}

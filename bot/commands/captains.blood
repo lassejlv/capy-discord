@@ -1,0 +1,100 @@
+/// `/captain`.
+namespace bot
+
+pub fn captain_card(place: Place, c: capy.Captain) -> Answer needs { Catalog, Store } {
+    let out = "### ${plain(c.name)}\n"
+    if c.description is .Some(d) { out.push("$d\n") }
+    if c.ask is .Some(a) && a.text is .Some(q) { out.push("**Waiting for you:** ${discord.clip(q, 800)}\n") }
+    let waiting = c.crew_needs_you ?? 0
+    if waiting > 0 { out.push("${plural(waiting, "crew thread")} waiting for you\n") }
+    let where = if c.project_id is .Some(p) { ", ${plain(name_of(.Projects, p))}" } else { "" }
+    out.push("-# ${c.status}, crew of ${c.crew_count ?? 0}$where")
+    if c.last_activity_at is .Some(at) { out.push("\n-# Last active ${ago(at)}") }
+    let first = if elsewhere(place, c.id) is .Some(b) { b.clone() } else { discord.button(.Primary, "Talk here", "talk:${c.id}") }
+    say(out).with_buttons([first, go("Message", "tell:${c.id}"), go("Crew", "crew:${c.id}"), go("Notes", "digest:${c.id}")])
+        .with_buttons([go("All Captains", "captains"), go("Refresh", "captain:${c.id}")])
+}
+
+pub fn captains_page() -> Answer needs { capy.Api } fails { capy.Error } {
+    let all = capy.list_captains()?.items
+    let items: Vec<Item> = []
+    for one in all {
+        if items.len() == PAGE { break }
+        let when = if one.last_activity_at is .Some(at) { ", ${ago(at)}" } else { "" }
+        items.push(item("**${plain(one.name)}**\n-# ${one.status}, crew of ${one.crew_count ?? 0}$when", "Open", "captain:${one.id}"))
+    }
+    let a = say(if all.is_empty() { "### Captains\nNone yet." } else { "### Captains" }).with_items(move items)
+    if all.len() > PAGE {
+        a = a.with_buttons([discord.select("captain", "All of them", [discord.SelectOption { label: discord.clip(o.name, 100), value: o.id.clone() } for o in all])])
+    }
+    a.with_buttons([discord.button(.Primary, "New Captain", "new-captain"), go("Home", "home")])
+}
+
+pub fn digest_answer(id: str) -> Answer needs { capy.Api } fails { capy.Error } {
+    let d = capy.captain_digest(id)?
+    let back = go("Back", "captain:$id")
+    let .Some(text) = d.markdown else { return say("### Notes\nThis Captain hasn't written anything down yet.").with_buttons([back]) }
+    say("${muted("${d.path ?? "Notes"}, updated ${ago(d.updated_at ?? "")}")}\n${to_discord(text)}").with_buttons([back])
+}
+
+pub fn crew_answer(id: str) -> Answer needs { capy.Api } fails { capy.Error } {
+    let crew = capy.captain_crew(id)?
+    let first: Vec<capy.Thread> = crew.slice(0, std.num.min(crew.len(), PAGE))
+    let a = say("### Crew\n-# ${plural(crew.len(), "thread")}").with_items([thread_item(t) for t in first])
+    if crew.len() > PAGE {
+        a = a.with_buttons([discord.select("show", "The rest", [discord.SelectOption { label: discord.clip(t.name(), 100), value: t.id.clone() } for t in crew.slice(PAGE, crew.len())])])
+    }
+    a.with_buttons([go("Back", "captain:$id")])
+}
+
+pub fn create_captain(place: Place, name: str, project: str, brief: Option<str>, model: Option<str>, request: str) -> Answer
+    needs { capy.Api, Catalog, Store }
+    fails { capy.Error }
+{
+    let choice: Option<capy.ModelChoice> = if model is .Some(m) { .Some(capy.ModelChoice { model_id: m.clone() }) } else { .None }
+    let made = capy.create_captain(capy.NewCaptain {
+        request_id: "$OWN_KEY$request",
+        name: name.clone(),
+        project_id: .Some(project.clone()),
+        brief: brief.clone(),
+        model: choice,
+        author_id: Store.read().members.lookup(place.user),
+    })?
+    Catalog.refresh()
+    captain_card(place, made).noting("Created.")
+}
+
+pub fn captain_commands(c: Ctx, name: str) -> Answer
+    needs { capy.Api, discord.Rest, Store, Catalog, DefaultProject, Hub }
+    fails { capy.Error, discord.RestError, Refusal }
+{
+    if name == "list" { return captains_page()? }
+    if name == "create" { return create_captain(c.place, c.need("name")?, c.project()?, c.get("brief"), c.pick("model", .Models)?, c.id)? }
+    let id = c.must_pick("captain", .Captains)?
+    match name {
+        "show" => captain_card(c.place, capy.get_captain(id)?),
+        "talk" => opened(c.place, open_here(c.place, id, capy.get_captain(id)?.name, false)?),
+        "digest" => digest_answer(id)?,
+        "crew" => crew_answer(id)?,
+        "recruit" => recruit(id, c.thread()?, false)?,
+        "dismiss" => {
+            let t = capy.remove_crew(id, c.thread()?)?
+            say("${plain(t.name())} left the crew.")
+        }
+        _ => fail refuse("I don't know that command."),
+    }
+}
+
+/// Adds a thread to a crew. When that changes who can see it, asks first.
+pub fn recruit(captain: str, thread: str, confirmed: bool) -> Answer needs { capy.Api } fails { capy.Error } {
+    try {
+        let t = capy.add_crew(captain, thread, confirmed)?
+        say("${plain(t.name())} joined the crew.").with_buttons([go("See the crew", "crew:$captain")])
+    } catch {
+        capy.Error.Refused { tag, why, confirmable } => {
+            if !confirmable { fail .Refused { tag, why, confirmable } }
+            say(why).with_buttons([discord.button(.Primary, "Add it anyway", "recruit:$captain:$thread"), go("Leave it", "captain:$captain")])
+        }
+        _ => ?
+    }
+}

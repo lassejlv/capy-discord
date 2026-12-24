@@ -1,0 +1,127 @@
+/// `/review`.
+namespace bot
+
+priv fn finding_line(f: capy.Finding) -> str {
+    let place = if f.file is .Some(file) { " ${plain(file)}${if f.line is .Some(n) { ":$n" } else { "" }}" } else { "" }
+    let summary = discord.clip(f.summary, 300)
+    let text = if f.github_comment_url is .Some(url) { "[${plain(summary)}]($url)" } else { plain(summary) }
+    "$text\n-# ${f.severity ?? "note"}, ${f.status ?? "open"}$place"
+}
+
+/// The review of a pull request, with a menu to settle its open findings.
+pub fn review_answer(p: Pull) -> Answer needs { capy.Api } fails { capy.Error } {
+    let .Some(r) = capy.pull_review(p.repo, p.number)? else {
+        return say("Capy hasn't reviewed ${p.repo}#${p.number}. Start with `/review start`.")
+    }
+    let out = "### [${p.repo}#${p.number}](https://github.com/${p.repo}/pull/${p.number})\n"
+    if !r.rounds.is_empty() {
+        let last = r.rounds[r.rounds.len() - 1].clone()
+        out.push("Latest round ${last.status}${if last.failure_message is .Some(why) { ": $why" } else { "" }}, ${plural(r.rounds.len(), "round")} in all\n")
+    }
+    let open: Vec<discord.SelectOption> = []
+    if r.findings.is_empty() { out.push("No findings.") }
+    for f in r.findings {
+        out.push("\n${finding_line(f)}\n")
+        if (f.status ?? "open") == "open" { open.push(discord.SelectOption { label: discord.clip(f.summary, 100), value: f.id.clone() }) }
+    }
+    let a = say(out)
+    let where = "${p.repo}#${p.number}"
+    if !open.is_empty() && where.len() < 85 {
+        a = a.with_buttons([discord.select("fixed:$where", "Mark a finding as resolved", open.clone())])
+            .with_buttons([discord.select("moot:$where", "Mark a finding as irrelevant", move open)])
+    }
+    a.with_buttons([go("Refresh", "review:$where")])
+}
+
+pub fn settle_finding(where: str, finding: str, status: str) -> Answer needs { capy.Api } fails { capy.Error, Refusal } {
+    let p = read_pull(where)?
+    let _ = capy.update_findings(p.repo, p.number, [capy.FindingUpdate { finding_id: finding.clone(), status: status.clone() }])?
+    review_answer(p)?
+}
+
+priv fn settings_answer(s: capy.ReviewSettings) -> Answer {
+    say("### ${s.repo}\nReviews start by themselves: ${s.auto_review}\nMildest finding posted: ${s.posting_threshold}\nFindings that need a closer look: ${yes_no(s.post_investigate)}\nNotes: ${yes_no(s.post_notes)}\nStatus check: ${yes_no(s.post_status_check)}")
+}
+
+priv fn scope_text(r: capy.Rule) -> str {
+    if r.scopes.is_empty() { return "every repository" }
+    std.text.join([("${s.repo ?? "every repository"} ${std.text.join(s.paths, ", ")}").trim() for s in r.scopes], ", ")
+}
+
+priv fn rules_answer(repo: Option<str>) -> Answer needs { capy.Api } fails { capy.Error } {
+    let rules = capy.list_rules(repo)?
+    if rules.is_empty() { return say("No rules yet. Add one with `/review rule-add`.") }
+    say("### Review rules\n${std.text.join([("${discord.clip(r.body, 400)}\n${muted("${r.status}, ${scope_text(r)}")}") for r in rules], "\n\n")}")
+}
+
+priv fn filters_answer() -> Answer needs { capy.Api } fails { capy.Error } {
+    let out = "### Review filters\n**Skipped pull requests**\n"
+    let filters = capy.list_filters()?
+    if filters.is_empty() { out.push("None\n") }
+    for f in filters { out.push("${plain(describe_filter(f))} in ${f.repo ?? "every repository"}\n") }
+    out.push("\n**Files left out**\n")
+    let ignored = capy.list_ignored_paths()?
+    if ignored.is_empty() { out.push("None") }
+    for p in ignored { out.push("`${std.text.join(p.patterns, "`, `")}` in ${p.repo ?? "every repository"}\n") }
+    say(out)
+}
+
+pub fn review_commands(c: Ctx, name: str) -> Answer needs { capy.Api, Catalog, Store } fails { capy.Error, Refusal } {
+    match name {
+        "start" => {
+            let p = read_pull(c.need("pull")?)?
+            let link = Store.read().link(c.place.channel)
+            let report_to: Option<str> = if link is .Some(l) { .Some(l.thread.clone()) } else { .None }
+            let r = capy.start_review(capy.NewReview {
+                repo: p.repo.clone(),
+                pr_number: p.number,
+                force_refresh: c.flag("again"),
+                tier: c.get("tier"),
+                source_thread_id: report_to,
+            })?
+            let what = if r.adopted { "That commit already has a review." } else { "Review started." }
+            say(what).with_buttons([discord.button(.Primary, "See the findings", "review:${p.repo}#${p.number}")])
+        }
+        "show" => review_answer(read_pull(c.need("pull")?)?)?,
+        "settings" => settings_answer(capy.review_settings(c.need("repo")?)?),
+        "configure" => settings_answer(capy.configure_reviews(capy.ReviewSettingsChange {
+            repo: c.need("repo")?,
+            auto_review: c.get("automatic"),
+            posting_threshold: c.get("threshold"),
+            post_investigate: c.flag("investigate"),
+            post_notes: c.flag("notes"),
+            post_status_check: c.flag("status-check"),
+        })?),
+        "rules" => rules_answer(read_repo(c)?)?,
+        "rule-add" => {
+            let repo = read_repo(c)?
+            let paths = read_list(c.get("paths") ?? "")
+            let scopes: Option<Vec<capy.Scope>> = if repo is .None && paths.is_empty() { .None } else { .Some([capy.Scope { repo: repo.clone(), paths }]) }
+            capy.create_rule(capy.RuleFields { body: c.get("text"), scopes })?
+            Catalog.refresh()
+            rules_answer(repo)?
+        }
+        "rule-edit" => {
+            let status: Option<str> = if c.flag("active") is .Some(on) { .Some(if on { "active" } else { "inactive" }) } else { .None }
+            capy.update_rule(c.must_pick("rule", .Rules)?, capy.RuleFields { body: c.get("text"), status })?
+            Catalog.refresh()
+            rules_answer(.None)?
+        }
+        "rule-delete" => confirm("this review rule", "del-rule:${c.must_pick("rule", .Rules)?}")?,
+        "filters" => filters_answer()?,
+        "filter-add" => {
+            let condition = capy.FilterCondition { field: c.need("field")?, negated: c.flag("not") == .Some(true), values: read_list(c.need("values")?) }
+            let _ = capy.create_filter(read_repo(c)?, move condition)?
+            Catalog.refresh()
+            filters_answer()?
+        }
+        "filter-delete" => confirm("this filter", "del-filter:${c.must_pick("filter", .Filters)?}")?,
+        "ignore-add" => {
+            let _ = capy.ignore_paths(read_repo(c)?, read_list(c.need("paths")?))?
+            Catalog.refresh()
+            filters_answer()?
+        }
+        "ignore-delete" => confirm("this entry, so the files are reviewed again", "del-ignored:${c.must_pick("ignored", .IgnoredPaths)?}")?,
+        _ => fail refuse("I don't know that command."),
+    }
+}

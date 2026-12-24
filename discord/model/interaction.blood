@@ -1,0 +1,120 @@
+/// Slash commands, buttons, menus, autocomplete and submitted modals, as they arrive.
+namespace discord
+
+pub const PING: u64 = 1
+pub const COMMAND: u64 = 2
+pub const COMPONENT: u64 = 3
+pub const AUTOCOMPLETE: u64 = 4
+pub const MODAL_SUBMIT: u64 = 5
+
+priv const SUBCOMMAND: u64 = 1
+priv const SUBCOMMAND_GROUP: u64 = 2
+
+/// One option as the person filled it in. `value` is raw JSON: text, a number or a boolean.
+@derive(Eq, Show, std.Json)
+pub struct DataOption {
+    name: str,
+    @std.Json(rename: "type") kind: u64,
+    @std.Json(raw: true) value: str = "",
+    options: Vec<DataOption> = [],
+    focused: bool = false,
+}
+
+pub fn DataOption.text(o: DataOption) -> str {
+    std.json.decode<str>(o.value) catch { std.json.Bad { .. } => o.value.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Input {
+    custom_id: str = "",
+    value: str = "",
+    values: Vec<str> = [],
+}
+
+/// What was typed, or what was picked in a menu.
+priv fn Input.answer(i: Input) -> str { if i.values.is_empty() { i.value.clone() } else { i.values[0].clone() } }
+
+/// A modal answers with rows of `components` or labels holding one `component`.
+@derive(Eq, Show, std.Json)
+pub struct InputRow {
+    components: Vec<Input> = [],
+    component: Option<Input> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Resolved {
+    messages: Map<str, Message> = Map.new(),
+    attachments: Map<str, Attachment> = Map.new(),
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InteractionData {
+    name: str = "",
+    options: Vec<DataOption> = [],
+    custom_id: str = "",
+    values: Vec<str> = [],
+    components: Vec<InputRow> = [],
+    target_id: Option<str> = .None,
+    resolved: Option<Resolved> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Interaction {
+    id: str,
+    application_id: str,
+    @std.Json(rename: "type") kind: u64,
+    token: str,
+    data: Option<InteractionData> = .None,
+    guild_id: Option<str> = .None,
+    channel_id: Option<str> = .None,
+    channel: Option<Channel> = .None,
+    member: Option<Member> = .None,
+    user: Option<User> = .None,
+    message: Option<Message> = .None,
+}
+
+/// Who did it: a member in a server, a plain user in a DM.
+pub fn Interaction.by(i: Interaction) -> Option<User> {
+    if i.member is .Some(m) && m.user is .Some(u) { return .Some(u.clone()) }
+    i.user.clone()
+}
+
+pub fn Interaction.roles(i: Interaction) -> Vec<str> {
+    if i.member is .Some(m) { m.roles.clone() } else { [] }
+}
+
+/// The command as typed, `issue create`, with the options that belong to it.
+@derive(Eq, Show)
+pub struct Call { path: str, options: Vec<DataOption> }
+
+pub fn Interaction.call(i: Interaction) -> Call {
+    let .Some(data) = i.data else { return Call { path: "", options: [] } }
+    let path = data.name.clone()
+    let options = data.options.clone()
+    while options.len() == 1 && (options[0].kind == SUBCOMMAND || options[0].kind == SUBCOMMAND_GROUP) {
+        path.push(" ${options[0].name}")
+        options = options[0].options.clone()
+    }
+    Call { path, options }
+}
+
+pub fn Call.find(c: Call, name: str) -> Option<str> {
+    for o in c.options { if o.name == name { return .Some(o.text()) } }
+    .None
+}
+
+/// The option being typed, during autocomplete.
+pub fn Call.focused(c: Call) -> Option<DataOption> {
+    for o in c.options { if o.focused { return .Some(o.clone()) } }
+    .None
+}
+
+/// A field of a submitted form. A menu left alone answers with empty text.
+pub fn Interaction.field(i: Interaction, custom_id: str) -> Option<str> {
+    let .Some(data) = i.data else { return .None }
+    for row in data.components {
+        for input in row.components { if input.custom_id == custom_id { return .Some(input.answer()) } }
+        if row.component is .Some(input) && input.custom_id == custom_id { return .Some(input.answer()) }
+    }
+    .None
+}
